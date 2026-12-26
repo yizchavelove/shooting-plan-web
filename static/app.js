@@ -31,6 +31,37 @@ const LIGHTING_OPTS = [
 ];
 const SHOT_SIZE_OPTS = ["", "全景", "全身", "中景", "半身", "近景", "特写"];
 const ASPECT_OPTS = ["3:4", "4:3", "16:9", "9:16", "1:1"];
+const REF_PLATFORMS = ["官方人设图", "小红书", "抖音", "B站", "微博", "Pinterest", "其他"];
+
+function refPlatformClass(plat) {
+  return {
+    "小红书": "p-xhs", "抖音": "p-dy", "B站": "p-bili",
+    "官方人设图": "p-off", "微博": "p-wb", "Pinterest": "p-pin",
+  }[plat] || "";
+}
+
+function refPlatformSearchUrl(plat, kw) {
+  const q = encodeURIComponent(String(kw || "").trim() || "cosplay");
+  switch (plat) {
+    case "小红书": return `https://www.xiaohongshu.com/search_result?keyword=${q}&source=web_search_result_notes`;
+    case "抖音": return `https://www.douyin.com/search/${q}`;
+    case "B站": return `https://search.bilibili.com/all?keyword=${q}`;
+    case "微博": return `https://s.weibo.com/weibo?q=${q}`;
+    case "Pinterest": return `https://www.pinterest.com/search/pins/?q=${q}`;
+    case "官方人设图": return `https://www.bing.com/images/search?q=${q}`;
+    default: return `https://www.bing.com/images/search?q=${q}`;
+  }
+}
+
+function defaultRefSlotsForPlan(p) {
+  const base = [p.work, ...(p.characters || []).slice(0, 2)].filter(Boolean).join(" ").trim() || p.title || "角色";
+  return [
+    { id: "rg_1", platform: "官方人设图", title: "官方立绘 / 三视图与服装细节", note: "核对服装结构、配饰左右位置、发色与鞋袜细节", image: "", source_url: "", search_kw: `${base} 官方立绘 人设图` },
+    { id: "rg_2", platform: "小红书", title: "小红书高赞正片构图与布光参考", note: "参考同角色热门成片的色调、景别节奏与影棚打光", image: "", source_url: "", search_kw: `${base} cos 正片` },
+    { id: "rg_3", platform: "B站", title: "B站角色实机 / PV 标志动作与眼神", note: "观察角色经典起手动作、微表情与镜头仰俯角度", image: "", source_url: "", search_kw: `${base} cos 摄影` },
+    { id: "rg_4", platform: "抖音", title: "抖音角色变装 / 动态神态参考", note: "观察动态甩发、转身回眸与特写互动情绪", image: "", source_url: "", search_kw: `${base} cos` },
+  ];
+}
 
 /* ---------- 通用工具：Toast、API、主题、图片压缩 ---------- */
 function toast(msg, isErr = false, durationMs = 0) {
@@ -484,6 +515,60 @@ function renderDetail() {
 
     ${sec("📋 方案概览", p.overview)}
 
+    ${(() => {
+      const refs = Array.isArray(p.ref_gallery) ? p.ref_gallery : [];
+      const uploadedCnt = refs.filter(r => r.image).length;
+      const baseKw = [p.work, ...(p.characters || []).slice(0, 2)].filter(Boolean).join(" ").trim() || p.title || "角色";
+      return `<div style="margin-top:16px">
+        <div class="row" style="gap:6px;align-items:center">
+          <h3 style="margin:0;flex:1">🖼 角色例图参考 <span class="tag meta">${refs.length ? `已传图 ${uploadedCnt}/${refs.length} 张` : "建议 2–5 张"}</span></h3>
+          <a class="sm chip no-print" href="${esc(refPlatformSearchUrl("小红书", baseKw + " cos"))}" target="_blank" rel="noopener" style="text-decoration:none">📕 搜小红书 ↗</a>
+          <a class="sm chip no-print" href="${esc(refPlatformSearchUrl("抖音", baseKw + " cos"))}" target="_blank" rel="noopener" style="text-decoration:none">🎵 搜抖音 ↗</a>
+          <a class="sm chip no-print" href="${esc(refPlatformSearchUrl("B站", baseKw + " cos"))}" target="_blank" rel="noopener" style="text-decoration:none">📺 搜B站 ↗</a>
+          <a class="sm chip no-print" href="${esc(refPlatformSearchUrl("官方人设图", baseKw + " 官方立绘 人设"))}" target="_blank" rel="noopener" style="text-decoration:none">🎨 官方人设 ↗</a>
+          ${readonlyMode ? "" : `<button class="sm primary no-print" id="addRefItem" type="button">＋ 添加例图</button>`}
+        </div>
+        ${refs.length ? `<div class="ref-grid">
+          ${refs.map((rg, idx) => {
+            const searchHref = rg.source_url || refPlatformSearchUrl(rg.platform, rg.search_kw || `${baseKw} ${rg.platform === "官方人设图" ? "官方立绘" : "cos"}`);
+            const pCls = refPlatformClass(rg.platform);
+            return `<div class="ref-card">
+              <div class="ref-thumb-wrap">
+                <span class="ref-plat ${pCls}">${esc(rg.platform)}</span>
+                ${rg.image
+                  ? `<img src="${esc(rg.image)}" alt="${esc(rg.title)}" data-zoom="${esc(rg.image)}">`
+                  : `<div class="ref-empty">
+                      <div style="font-size:24px;opacity:.75">${rg.platform === "官方人设图" ? "🎨" : rg.platform === "小红书" ? "📕" : rg.platform === "抖音" ? "🎵" : rg.platform === "B站" ? "📺" : "🖼"}</div>
+                      <div class="muted" style="font-size:11.5px">${esc(rg.search_kw || baseKw)}</div>
+                      <div class="row" style="justify-content:center;gap:5px">
+                        <a class="sm chip" href="${esc(searchHref)}" target="_blank" rel="noopener" style="text-decoration:none">🔍 去${esc(rg.platform)} ↗</a>
+                        ${readonlyMode ? "" : `<button class="sm primary" type="button" data-ref-edit="${idx}">📤 传图/粘贴</button>`}
+                      </div>
+                    </div>`}
+              </div>
+              <div class="ref-body">
+                <div class="ref-title">${esc(rg.title)}</div>
+                ${rg.note ? `<div class="ref-note">${esc(rg.note)}</div>` : ""}
+                <div class="ref-actions no-print">
+                  ${rg.source_url ? `<a class="sm" href="${esc(rg.source_url)}" target="_blank" rel="noopener" style="text-decoration:none">原帖 ↗</a>` : `<a class="sm" href="${esc(searchHref)}" target="_blank" rel="noopener" style="text-decoration:none">找图 ↗</a>`}
+                  <span class="sp"></span>
+                  ${readonlyMode ? "" : `
+                    <button class="sm" type="button" data-ref-move="left" data-ref-idx="${idx}" ${idx === 0 ? "disabled" : ""} title="左移">←</button>
+                    <button class="sm" type="button" data-ref-move="right" data-ref-idx="${idx}" ${idx === refs.length - 1 ? "disabled" : ""} title="右移">→</button>
+                    <button class="sm" type="button" data-ref-edit="${idx}">${rg.image ? "编辑" : "传图"}</button>
+                    <button class="sm danger" type="button" data-ref-del="${idx}">删</button>
+                  `}
+                </div>
+              </div>
+            </div>`;
+          }).join("")}
+        </div>` : `<div class="row" style="margin-top:8px;padding:12px 14px;border-radius:10px;border:1px dashed var(--line);background:var(--card-alt);align-items:center">
+          <span class="muted" style="font-size:13px;flex:1">还没有添加角色例图（可收录 2–5 张小红书/抖音/B站/官方人设图，方便摄影师对照观察服装、配饰与神态）。</span>
+          ${readonlyMode ? "" : `<button class="sm mint no-print" id="seedRefSlots" type="button">✨ 生成 4 个平台参考槽位</button>`}
+        </div>`}
+      </div>`;
+    })()}
+
     <h3>🗺 场地与布景俯视图</h3>
     <div class="diagram-box">
       <div class="diagram-bar">
@@ -700,6 +785,30 @@ function renderDetail() {
   });
 
   if (readonlyMode) return;
+
+  const saveRefGallery = async (nextList, msg) => {
+    await api("PUT", "/api/plans/" + p.id, { ref_gallery: nextList });
+    if (msg) toast(msg);
+    reload();
+  };
+  if ($("#addRefItem")) $("#addRefItem").addEventListener("click", () => refGalleryForm(p, -1));
+  if ($("#seedRefSlots")) $("#seedRefSlots").addEventListener("click", async () => {
+    await saveRefGallery(defaultRefSlotsForPlan(p), "已生成 4 个平台参考槽位，点「传图/粘贴」即可补图");
+  });
+  $$("[data-ref-edit]").forEach(b => b.addEventListener("click", () => refGalleryForm(p, +b.dataset.refEdit)));
+  $$("[data-ref-del]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("删除这张角色例图？")) return;
+    const next = (p.ref_gallery || []).filter((_, i) => i !== +b.dataset.refDel);
+    await saveRefGallery(next, "例图已删除");
+  }));
+  $$("[data-ref-move]").forEach(b => b.addEventListener("click", async () => {
+    const idx = +b.dataset.refIdx;
+    const to = b.dataset.refMove === "left" ? idx - 1 : idx + 1;
+    const next = [...(p.ref_gallery || [])];
+    if (to < 0 || to >= next.length) return;
+    [next[idx], next[to]] = [next[to], next[idx]];
+    await saveRefGallery(next);
+  }));
 
   if ($("#addSet")) $("#addSet").addEventListener("click", () => setForm(null));
   if ($("#aiAddSet")) $("#aiAddSet").addEventListener("click", () => aiAddSetForm(p));
@@ -1093,6 +1202,24 @@ function renderOnsite() {
       <div style="background:#fff;border-radius:10px;overflow:hidden">${Diagrams.renderDiagramSVG(sd)}</div>
       ${p.set_desc ? `<p style="margin:8px 0 0;font-size:14px;opacity:.9">${esc(p.set_desc)}</p>` : ""}
     </div>`;
+  } else if (osState.drawer === "refs") {
+    const refs = Array.isArray(p.ref_gallery) ? p.ref_gallery : [];
+    const baseKw = [p.work, ...(p.characters || []).slice(0, 2)].filter(Boolean).join(" ").trim() || p.title || "角色";
+    drawerHtml = `<div class="os-drawer">
+      <div class="row" style="margin-bottom:8px"><b>🖼 角色例图参考（${refs.length} 张）</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
+      ${refs.length ? `<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:10px">
+        ${refs.map(rg => {
+          const href = rg.source_url || refPlatformSearchUrl(rg.platform, rg.search_kw || baseKw);
+          return `<div style="background:rgba(255,255,255,0.08);border-radius:10px;overflow:hidden;padding:8px">
+            <div style="font-size:11px;opacity:.8;margin-bottom:4px"><b>${esc(rg.platform)}</b> · ${esc(rg.title)}</div>
+            ${rg.image
+              ? `<img src="${esc(rg.image)}" alt="${esc(rg.title)}" data-os-zoom="${esc(rg.image)}" style="width:100%;max-height:160px;object-fit:cover;border-radius:7px;cursor:zoom-in;display:block">`
+              : `<a href="${esc(href)}" target="_blank" rel="noopener" style="display:block;padding:18px 8px;text-align:center;border:1px dashed rgba(255,255,255,0.28);border-radius:7px;color:#9fd8a8;text-decoration:none;font-size:12px">🔍 去${esc(rg.platform)}看图 ↗</a>`}
+            ${rg.note ? `<div style="font-size:12px;opacity:.78;margin-top:5px;line-height:1.4">${esc(rg.note)}</div>` : ""}
+          </div>`;
+        }).join("")}
+      </div>` : '<p style="opacity:.7">暂未添加角色例图，可在详情页「角色例图参考」中上传或粘贴截图。</p>'}
+    </div>`;
   } else if (osState.drawer === "props") {
     const { styles, resolve } = propStyleBuckets(p);
     const curSetName = s ? s.name : "";
@@ -1186,6 +1313,7 @@ function renderOnsite() {
       <span class="sp"></span>
       <button class="sm ${osState.drawer === "lighting" ? "mint" : "ghost"}" data-os-drawer="lighting">💡 灯位图</button>
       <button class="sm ${osState.drawer === "set" ? "mint" : "ghost"}" data-os-drawer="set">🗺 布景</button>
+      <button class="sm ${osState.drawer === "refs" ? "mint" : "ghost"}" data-os-drawer="refs">🖼 例图</button>
       <button class="sm ${osState.drawer === "props" ? "mint" : "ghost"}" data-os-drawer="props">🎒 道具</button>
     </div>
 
@@ -1216,6 +1344,7 @@ function renderOnsite() {
     osState.propStyle = b.dataset.osPstyle;
     renderOnsite();
   }));
+  el.querySelectorAll("[data-os-zoom]").forEach(img => img.addEventListener("click", () => openLightbox(img.dataset.osZoom)));
   el.querySelectorAll("[data-os-done]").forEach(b => b.addEventListener("click", async () => {
     const sh = findShot(+b.dataset.osDone);
     if (!sh) return;
@@ -1478,6 +1607,138 @@ function shotForm(sh, setId) {
       toast(sh ? "分镜已更新" : "分镜已添加");
       openPlan(curPlan.id);
     } catch (e) { $("#fe").textContent = e.message; }
+  });
+}
+
+function refGalleryForm(plan, idx = -1) {
+  const list = Array.isArray(plan.ref_gallery) ? [...plan.ref_gallery] : [];
+  if (idx < 0 && list.length >= 8) {
+    toast("单个方案最多收录 8 张角色例图（建议精选 2–5 张）", true);
+    return;
+  }
+  const cur = idx >= 0 ? (list[idx] || {}) : {};
+  const baseKw = [plan.work, ...(plan.characters || []).slice(0, 2)].filter(Boolean).join(" ").trim() || plan.title || "";
+  const defaultPlat = cur.platform || "官方人设图";
+
+  let onPaste = null;
+  const detachPaste = () => {
+    if (onPaste) {
+      document.removeEventListener("paste", onPaste);
+      onPaste = null;
+    }
+  };
+
+  showModal(`
+    <h2>${idx >= 0 ? "✏️ 编辑角色例图" : "🖼 添加角色例图参考"}</h2>
+    <p class="muted">支持从本地上传或 <b>直接按 Ctrl+V 粘贴截图</b>（自动压缩加密存库，防小红书/抖音/B站外链失效），方便摄影师对照观察服装、配饰与神态。</p>
+    <div class="form-2col">
+      <div>
+        <label for="rg_plat">来源平台</label>
+        <select id="rg_plat">
+          ${REF_PLATFORMS.map(v => `<option value="${esc(v)}" ${defaultPlat === v ? "selected" : ""}>${esc(v)}</option>`).join("")}
+        </select>
+      </div>
+      <div>${field("参考标题 *", "rg_title", cur.title || "", 0, "如：官方全身立绘 / 小红书影棚光影参考")}</div>
+    </div>
+    <label>🖼 例图（点击上传、粘贴直链，或直接 Ctrl+V 粘贴剪贴板截图）</label>
+    <div class="row">
+      <input id="rg_img" value="${esc(cur.image || "")}" placeholder="/uploads/... 或 https://...（也可直接 Ctrl+V 粘贴图片）" style="flex:1">
+      <button type="button" id="rg_upBtn">📤 上传图片</button>
+      <input type="file" id="rg_file" accept="image/*" style="display:none">
+    </div>
+    <div id="rg_preview" style="margin-top:8px">${cur.image ? `<img src="${esc(cur.image)}" style="max-height:170px;border-radius:8px;border:1px solid var(--line)">` : '<div class="muted" style="font-size:12px;padding:10px;border:1px dashed var(--line);border-radius:8px;text-align:center">📋 提示：去小红书/抖音/B站截图后，回到这里直接按 <b>Ctrl+V</b> 即可自动上传预览</div>'}</div>
+    ${field("供摄影师观察的要点（服装 / 配饰 / 表情 / 光影）", "rg_note", cur.note || "", 1, "如：注意发饰在右侧、外套拉链半开、冷蓝逆光压暗背景…")}
+    ${field("原帖 / 来源链接（可选，如小红书/抖音/B站帖子地址）", "rg_src", cur.source_url || "", 0, "https://...")}
+    ${field("快捷找图关键词（可选）", "rg_kw", cur.search_kw || (baseKw ? `${baseKw} cos` : ""), 0, "作品名 + 角色名")}
+    <div class="err" id="rg_err"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="rg_save" type="button">💾 保存例图</button>
+      <a class="sm chip" id="rg_jump" href="#" target="_blank" rel="noopener" style="text-decoration:none">🔍 去该平台找图 ↗</a>
+      <span class="sp"></span>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `, false, detachPaste);
+
+  const syncJump = () => {
+    const plat = $("#rg_plat").value;
+    const kw = $("#rg_kw").value.trim() || baseKw;
+    $("#rg_jump").href = refPlatformSearchUrl(plat, kw);
+    $("#rg_jump").textContent = `🔍 去${plat}找图 ↗`;
+  };
+  syncJump();
+  $("#rg_plat").addEventListener("change", syncJump);
+  $("#rg_kw").addEventListener("input", syncJump);
+
+  const uploadImgFile = async (file) => {
+    if (!file) return;
+    const btn = $("#rg_upBtn");
+    btn.disabled = true; btn.textContent = "压缩上传中…";
+    $("#rg_err").textContent = "";
+    try {
+      const dataUrl = await compressImageFile(file);
+      const r = await api("POST", "/api/uploads", { data_url: dataUrl });
+      if ($("#rg_img")) {
+        $("#rg_img").value = r.url;
+        $("#rg_preview").innerHTML = `<img src="${esc(r.url)}" style="max-height:170px;border-radius:8px;border:1px solid var(--line)">`;
+        toast(`例图已上传 (${Math.round(r.size / 1024)} KB)`);
+      }
+    } catch (err) {
+      if ($("#rg_err")) $("#rg_err").textContent = err.message;
+    } finally {
+      if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = "📤 上传图片"; }
+    }
+  };
+
+  $("#rg_upBtn").addEventListener("click", () => $("#rg_file").click());
+  $("#rg_file").addEventListener("change", e => uploadImgFile(e.target.files[0]));
+  $("#rg_img").addEventListener("change", () => {
+    const u = $("#rg_img").value.trim();
+    $("#rg_preview").innerHTML = u
+      ? `<img src="${esc(u)}" style="max-height:170px;border-radius:8px;border:1px solid var(--line)">`
+      : "";
+  });
+
+  onPaste = (ev) => {
+    if (!$("#rg_img")) { detachPaste(); return; }
+    const items = (ev.clipboardData && ev.clipboardData.items) || [];
+    for (const it of items) {
+      if (it.type && it.type.startsWith("image/")) {
+        ev.preventDefault();
+        uploadImgFile(it.getAsFile());
+        return;
+      }
+    }
+  };
+  document.addEventListener("paste", onPaste);
+
+  $("#rg_save").addEventListener("click", async () => {
+    const title = $("#rg_title").value.trim();
+    const image = $("#rg_img").value.trim();
+    const source_url = $("#rg_src").value.trim();
+    const note = $("#rg_note").value.trim();
+    if (!title && !image && !source_url) {
+      $("#rg_err").textContent = "请至少填写标题、上传例图或填写来源链接";
+      return;
+    }
+    const item = {
+      id: cur.id || ("rg_" + Date.now().toString(36)),
+      platform: $("#rg_plat").value,
+      title: title || `${$("#rg_plat").value}参考图`,
+      note,
+      image,
+      source_url,
+      search_kw: $("#rg_kw").value.trim(),
+    };
+    const next = [...list];
+    if (idx >= 0) next[idx] = item;
+    else next.push(item);
+    try {
+      await api("PUT", "/api/plans/" + plan.id, { ref_gallery: next });
+      detachPaste();
+      closeModal(true);
+      toast(idx >= 0 ? "角色例图已更新" : "角色例图已添加");
+      openPlan(plan.id);
+    } catch (e) { $("#rg_err").textContent = e.message; }
   });
 }
 
@@ -2204,6 +2465,17 @@ function buildPdfPlanHtml(p, opts) {
       <pre class="wrap">${esc(p.overview)}</pre>
     </div>` : ""}
 
+    ${(opts.refGallery && p.ref_gallery && p.ref_gallery.length) ? `<div class="pdf-block">
+      <div class="pdf-section-title">角色例图参考（${p.ref_gallery.length} 张）</div>
+      <div class="pdf-refs">
+        ${p.ref_gallery.map(rg => `<div class="pdf-ref-item">
+          ${rg.image ? `<img src="${esc(rg.image)}" alt="${esc(rg.title)}">` : ""}
+          <div style="font-size:11.5px;font-weight:700">[${esc(rg.platform)}] ${esc(rg.title)}</div>
+          ${rg.note ? `<div class="muted" style="font-size:10.5px;margin-top:2px">${esc(rg.note)}</div>` : ""}
+        </div>`).join("")}
+      </div>
+    </div>` : ""}
+
     ${opts.setDiag ? `<div class="pdf-block">
       <div class="pdf-section-title">场地与布景俯视图</div>
       <div class="diagram-box"><div class="diagram">${Diagrams.renderDiagramSVG(setDiag)}</div></div>
@@ -2264,7 +2536,7 @@ function buildPdfPlanHtml(p, opts) {
 
 async function exportPlansAsPdf(planDetails, fileTitle, opts = {}) {
   const cfg = {
-    overview: true, setDiag: true, lighting: true,
+    overview: true, refGallery: true, setDiag: true, lighting: true,
     shots: true, refImg: true, props: true, notes: true, ...opts,
   };
   const area = $("#printArea");
@@ -2320,6 +2592,7 @@ async function openPdfExportModal() {
     <label>导出内容板块</label>
     <div class="row" style="margin-top:4px">
       <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_ov" checked> 概览与通告</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_rg" checked> 角色例图参考</label>
       <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_set" checked> 布景俯视图</label>
       <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_light" checked> 打光灯位图</label>
       <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_shots" checked> 分镜脚本</label>
@@ -2346,7 +2619,8 @@ async function openPdfExportModal() {
         else details.push((await api("GET", "/api/plans/" + id)).plan);
       }
       const opts = {
-        overview: $("#po_ov").checked, setDiag: $("#po_set").checked,
+        overview: $("#po_ov").checked, refGallery: $("#po_rg").checked,
+        setDiag: $("#po_set").checked,
         lighting: $("#po_light").checked, shots: $("#po_shots").checked,
         refImg: $("#po_ref").checked, props: $("#po_props").checked,
         notes: $("#po_notes").checked,

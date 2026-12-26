@@ -25,6 +25,7 @@ POSE_TYPES = [
 LIGHTING_TYPES = ["restore", "sweet", "night", "rembrandt", "butterfly", "outdoor", "generic"]
 SHOT_SIZES = ["全景", "全身", "中景", "半身", "近景", "特写"]
 ASPECTS = ["3:4", "4:3", "16:9", "9:16", "1:1"]
+REF_PLATFORMS = ["官方人设图", "小红书", "抖音", "B站", "微博", "Pinterest", "其他"]
 
 # 各平台官方最新端点与推荐模型（2026-12 对照各平台官方文档核验）
 PROVIDER_PRESETS = {
@@ -840,6 +841,12 @@ def build_prompt(form):
             }],
         }],
         "props": [{"name": "道具名", "category": "必备或加分", "style": "所属风格名（与对应套系风格一致，跨套共用填 通用）"}],
+        "ref_gallery": [{
+            "platform": "官方人设图|小红书|抖音|B站|微博 之一",
+            "title": "参考图主题（如 官方全身立绘与服装细节 / 影棚高赞光影构图）",
+            "note": "供摄影师重点观察的服装配饰、发色、表情或机位要点",
+            "search_kw": "去该平台搜参考图的精准关键词（作品+角色+风格）",
+        }],
     }
     lines = [
         "请为下面的角色拍摄需求策划一套完整的 cosplay 拍摄方案。",
@@ -876,6 +883,8 @@ def build_prompt(form):
         "蝴蝶光人像=butterfly，外景自然光=outdoor，其他=generic。",
         "8. 每张分镜如果用到道具清单或布景中的视觉道具（如机车、汽车、座椅、烟雾、光束、霓虹、行李箱、乐器、头盔或特色道具），"
         "请在该分镜的 scene_props 数组里写明名称与画面位置 pos（left/right/bg_right/fg_left 等），系统会自动补充分镜示意图的图例道具。",
+        "9. ref_gallery 请给 3–4 张建议摄影师收集的角色例图参考位（覆盖 官方人设图、小红书、B站、抖音 等平台），"
+        "每条写清 title、摄影师观察要点 note 与精准搜索词 search_kw（不要编造图片 URL）。",
         "",
         "【输出格式】只返回一个 JSON 对象，不要 markdown 代码块，不要任何解释文字。"
         "字段结构如下（值是字段说明，替换成实际内容）：",
@@ -1257,6 +1266,90 @@ def extract_json(text, finish_reason="", usage=None):
                   502, "bad_json")
 
 
+def _clean_http_url(v):
+    s = _clean_str(v, 500)
+    if not s:
+        return ""
+    if s.startswith(("https://", "http://")):
+        return s
+    return ""
+
+
+def _clean_ref_img(v):
+    s = _clean_str(v, 500)
+    if not s:
+        return ""
+    if s.startswith("/uploads/") and ".." not in s and "/" not in s[len("/uploads/"):]:
+        return s
+    if s.startswith(("https://", "http://")):
+        return s
+    return ""
+
+
+def clean_ref_gallery(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = []
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for i, it in enumerate(raw[:8]):
+        if not isinstance(it, dict):
+            continue
+        plat = _clean_str(it.get("platform"), 20)
+        if plat not in REF_PLATFORMS:
+            plat = "其他"
+        title = _clean_str(it.get("title"), 80)
+        note = _clean_str(it.get("note"), 260)
+        img = _clean_ref_img(it.get("image"))
+        src = _clean_http_url(it.get("source_url"))
+        kw = _clean_str(it.get("search_kw"), 80)
+        if not (title or img or src or note):
+            continue
+        out.append({
+            "id": _clean_str(it.get("id"), 24) or f"rg_{i + 1}",
+            "platform": plat,
+            "title": title or f"{plat}参考图 {i + 1}",
+            "note": note,
+            "image": img,
+            "source_url": src,
+            "search_kw": kw,
+        })
+    return out
+
+
+def default_ref_gallery(work, characters):
+    kw_base = " ".join(x for x in [work, " ".join((characters or [])[:2])] if x).strip() or "角色"
+    return [
+        {
+            "id": "rg_1", "platform": "官方人设图",
+            "title": "官方立绘 / 三视图与服装细节",
+            "note": "核对服装结构、配饰左右位置、发色与鞋袜细节",
+            "image": "", "source_url": "", "search_kw": f"{kw_base} 官方立绘 人设图",
+        },
+        {
+            "id": "rg_2", "platform": "小红书",
+            "title": "小红书高赞正片构图与布光参考",
+            "note": "参考同角色热门成片的色调、景别节奏与影棚打光氛围",
+            "image": "", "source_url": "", "search_kw": f"{kw_base} cos 正片",
+        },
+        {
+            "id": "rg_3", "platform": "B站",
+            "title": "B站角色实机 / PV 标志动作与眼神",
+            "note": "观察角色经典起手动作、微表情与镜头仰俯角度",
+            "image": "", "source_url": "", "search_kw": f"{kw_base} cos 摄影",
+        },
+        {
+            "id": "rg_4", "platform": "抖音",
+            "title": "抖音角色变装 / 氛围神态参考",
+            "note": "观察动态甩发、转身回眸与特写互动情绪",
+            "image": "", "source_url": "", "search_kw": f"{kw_base} cos",
+        },
+    ]
+
+
 def clean_scene_props(raw):
     if isinstance(raw, str):
         try:
@@ -1361,9 +1454,13 @@ def clean_generated_plan(data, form):
                 "category": cat if cat in ("必备", "加分", "妆造", "器材") else "必备",
                 "style_tag": "" if st in ("", "通用", "全部") else st,
             })
+    work_val = _clean_str(data.get("work"), 120) or _clean_str(form.get("work"), 120)
+    ref_gallery = clean_ref_gallery(data.get("ref_gallery"))
+    if not ref_gallery:
+        ref_gallery = default_ref_gallery(work_val, characters)
     return {
         "title": title,
-        "work": _clean_str(data.get("work"), 120) or _clean_str(form.get("work"), 120),
+        "work": work_val,
         "characters": characters,
         "costumes": _clean_str(data.get("costumes"), 200)
                     or _clean_str(form.get("costumes"), 200),
@@ -1376,6 +1473,7 @@ def clean_generated_plan(data, form):
         "order_desc": _clean_str(data.get("order_desc")),
         "pitfalls": _clean_str(data.get("pitfalls")),
         "notes": _clean_str(data.get("notes")),
+        "ref_gallery": ref_gallery,
         "sets": sets,
         "props": props,
     }

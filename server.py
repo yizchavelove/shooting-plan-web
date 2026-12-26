@@ -40,7 +40,7 @@ MAX_UPLOAD_BYTES = 2_500_000  # 2.5 MB 压缩参考图上限
 PLAN_FIELDS = [
     "title", "work", "costumes", "status", "overview",
     "set_desc", "order_desc", "pitfalls", "notes",
-    "shoot_date", "location", "call_time", "crew", "budget", "diagram_json",
+    "shoot_date", "location", "call_time", "crew", "budget", "diagram_json", "ref_gallery",
 ]
 STATUSES = ["筹备中", "已拍", "已出图", "搁置"]
 POSE_TYPES = byok.POSE_TYPES
@@ -165,6 +165,7 @@ def init_db():
         ("crew", "TEXT DEFAULT ''"),
         ("budget", "TEXT DEFAULT ''"),
         ("diagram_json", "TEXT DEFAULT ''"),
+        ("ref_gallery", "TEXT DEFAULT '[]'"),
         ("share_token", "TEXT DEFAULT ''"),
     ]:
         _ensure_column(conn, "plans", col, col_def)
@@ -318,7 +319,7 @@ def insert_full_plan(conn, user_id, p):
     cur = conn.execute(
         "INSERT INTO plans(user_id,title,work,characters,costumes,tags,status,overview,"
         "set_desc,order_desc,pitfalls,notes,shoot_date,location,call_time,crew,budget,"
-        "diagram_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        "diagram_json,ref_gallery,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (
             user_id,
             clean_str(p.get("title"), 120) or "未命名方案",
@@ -338,6 +339,7 @@ def insert_full_plan(conn, user_id, p):
             clean_str(p.get("crew"), 300),
             clean_str(p.get("budget"), 120),
             clean_json_str(p.get("diagram_json")),
+            json.dumps(byok.clean_ref_gallery(p.get("ref_gallery")), ensure_ascii=False),
             now, now,
         ),
     )
@@ -448,6 +450,7 @@ def _hydrate_plan_row(row):
     d = dict(row)
     d["characters"] = json.loads(d.get("characters") or "[]")
     d["tags"] = json.loads(d.get("tags") or "[]")
+    d["ref_gallery"] = byok.clean_ref_gallery(d.get("ref_gallery"))
     return d
 
 
@@ -994,12 +997,14 @@ class Handler(BaseHTTPRequestHandler):
             if f in data:
                 if f == "diagram_json":
                     vals[f] = clean_json_str(data.get(f))
+                elif f == "ref_gallery":
+                    vals[f] = json.dumps(byok.clean_ref_gallery(data.get(f)), ensure_ascii=False)
                 else:
                     vals[f] = clean_str(data.get(f))
             elif existing is not None:
                 vals[f] = existing[f]
             else:
-                vals[f] = ""
+                vals[f] = "[]" if f == "ref_gallery" else ""
         vals["title"] = title
         vals["status"] = status
         if "characters" in data or existing is None:
