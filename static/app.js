@@ -129,8 +129,10 @@ function showNavButtons(loggedIn) {
   if (loggedIn && me) $("#who").textContent = "👤 " + me.username;
 }
 
-/* ---------- 模态框 ---------- */
-function showModal(html, wide = false) {
+/* ---------- 模态框（支持子弹窗关闭后自动返回上一弹窗） ---------- */
+let modalOnClose = null;
+function showModal(html, wide = false, onClose = null) {
+  modalOnClose = typeof onClose === "function" ? onClose : null;
   $("#modal").innerHTML = `<div class="modal-bg"><div class="modal ${wide ? "wide" : ""}">${html}</div></div>`;
   const bg = $(".modal-bg");
   let bgDownTarget = null;
@@ -139,9 +141,14 @@ function showModal(html, wide = false) {
     if (e.target === bg && bgDownTarget === bg) closeModal();
     bgDownTarget = null;
   });
-  $$("#modal [data-close-modal]").forEach(b => b.addEventListener("click", closeModal));
+  $$("#modal [data-close-modal]").forEach(b => b.addEventListener("click", () => closeModal()));
 }
-function closeModal() { $("#modal").innerHTML = ""; }
+function closeModal(skipCallback = false) {
+  const cb = modalOnClose;
+  modalOnClose = null;
+  $("#modal").innerHTML = "";
+  if (!skipCallback && typeof cb === "function") cb();
+}
 
 const field = (label, id, val, ta, placeholder = "") => `<label for="${id}">${label}</label>` + (
   ta
@@ -295,6 +302,7 @@ function renderList() {
   $$(".plan-card").forEach(c => c.addEventListener("click", () => openPlan(+c.dataset.planId)));
   $("#newPlan").addEventListener("click", () => planForm(null));
   $("#aiGen2").addEventListener("click", () => aiGenerateForm());
+  syncAiJobUI();
   const doSeed = async () => {
     try {
       const d = await api("POST", "/api/plans/seed");
@@ -1312,7 +1320,8 @@ function setForm(s) {
 
 /* ---------- API 设置（BYOK） ---------- */
 let apiPresets = {};
-async function apiSettingsForm() {
+async function apiSettingsForm(onBack = null) {
+  const backCb = typeof onBack === "function" ? onBack : null;
   let d;
   try { d = await api("GET", "/api/settings/api"); } catch (e) { toast(e.message, true); return; }
   apiPresets = d.presets;
@@ -1346,9 +1355,9 @@ async function apiSettingsForm() {
       <button id="a_test" type="button">🔌 测试连接</button>
       ${cur.has_key ? '<button class="danger" id="a_del" type="button">删除 Key</button>' : ""}
       <span class="sp"></span>
-      <button data-close-modal type="button">关闭</button>
+      <button data-close-modal type="button">${backCb ? "← 返回 AI 生成" : "关闭"}</button>
     </div>
-  `);
+  `, false, backCb);
 
   const vals = () => ({
     provider: $("#a_provider").value, base_url: $("#a_base").value.trim(),
@@ -1356,6 +1365,7 @@ async function apiSettingsForm() {
   });
   function renderModelChips(list, labelPrefix = "推荐：") {
     const box = $("#a_modelChips");
+    if (!box) return;
     if (!list || !list.length) { box.innerHTML = ""; return; }
     box.innerHTML = `<span class="muted" style="font-size:12px">${esc(labelPrefix)}</span>` +
       list.map(m => `<button type="button" class="sm chip" data-pick-model="${esc(m)}">${esc(m)}</button>`).join("");
@@ -1388,128 +1398,260 @@ async function apiSettingsForm() {
       const r = await api("POST", "/api/settings/api/models", vals());
       if (r.models && r.models.length) {
         renderModelChips(r.models, `实测可用 (${r.count})：`);
-        $("#a_msg").textContent = `✅ 已拉取 ${r.count} 个可用模型，点击上方标签即可填入。`;
+        if ($("#a_msg")) $("#a_msg").textContent = `✅ 已拉取 ${r.count} 个可用模型，点击上方标签即可填入。`;
       } else {
-        $("#a_msg").textContent = "该平台未返回模型列表，请手动填写模型名。";
+        if ($("#a_msg")) $("#a_msg").textContent = "该平台未返回模型列表，请手动填写模型名。";
       }
-    } catch (e) { $("#ae2").textContent = e.message; }
-    b.disabled = false; b.textContent = "🔍 拉取可用模型";
+    } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
+    if (b.isConnected) { b.disabled = false; b.textContent = "🔍 拉取可用模型"; }
   });
   $("#a_save").addEventListener("click", async () => {
     $("#ae2").textContent = ""; $("#a_msg").textContent = "";
     try {
       await api("PUT", "/api/settings/api", vals());
+      if (aiJob.errorCode === "no_api_key") { aiJob.error = ""; aiJob.errorCode = ""; }
       $("#a_msg").textContent = "✅ 已加密保存。";
-      setTimeout(apiSettingsForm, 600);
-    } catch (e) { $("#ae2").textContent = e.message; }
+      setTimeout(() => { if ($("#a_save")) apiSettingsForm(backCb); }, 600);
+    } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
   });
   $("#a_test").addEventListener("click", async () => {
     const b = $("#a_test"); b.disabled = true; b.textContent = "测试中…";
     $("#ae2").textContent = ""; $("#a_msg").textContent = "";
     try {
       const r = await api("POST", "/api/settings/api/test", vals());
-      $("#a_msg").textContent = "✅ " + r.message;
-    } catch (e) { $("#ae2").textContent = e.message; }
-    b.disabled = false; b.textContent = "🔌 测试连接";
+      if ($("#a_msg")) $("#a_msg").textContent = "✅ " + r.message;
+    } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
+    if (b.isConnected) { b.disabled = false; b.textContent = "🔌 测试连接"; }
   });
   if ($("#a_del")) $("#a_del").addEventListener("click", async () => {
     if (!confirm("删除已保存的 API Key？")) return;
-    try { await api("DELETE", "/api/settings/api/key"); apiSettingsForm(); }
-    catch (e) { $("#ae2").textContent = e.message; }
+    try { await api("DELETE", "/api/settings/api/key"); apiSettingsForm(backCb); }
+    catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
   });
 }
 
-/* ---------- AI 生成完整方案 & AI 单套续写分镜 ---------- */
+/* ---------- AI 生成完整方案 & AI 单套续写分镜（草稿持久化 + 后台运行态保持） ---------- */
+let aiJob = { running: false, startedAt: 0, error: "", errorCode: "", tickId: null, lastPlan: null };
+let aiExpandDrafts = {};
+let aiExpandJob = { running: false, setId: null, startedAt: 0, error: "", errorCode: "", tickId: null };
+
+function loadAiDraft() {
+  let pref = {}, saved = null;
+  try { pref = JSON.parse(localStorage.getItem("spw_ai_pref") || "{}") || {}; } catch (_) {}
+  try { saved = JSON.parse(localStorage.getItem("spw_ai_draft") || "null"); } catch (_) {}
+  if (saved && typeof saved === "object") {
+    return {
+      work: saved.work || "", characters: saved.characters || "", costumes: saved.costumes || "",
+      styles: Array.isArray(saved.styles) ? saved.styles : ["还原"],
+      style_free: saved.style_free || "",
+      location: saved.location ?? pref.location ?? "",
+      model_count: saved.model_count || pref.model_count || "单模特",
+      equipment: saved.equipment ?? pref.equipment ?? "",
+      budget: saved.budget ?? pref.budget ?? "",
+      existing_props: saved.existing_props || "",
+      extra: saved.extra || "",
+    };
+  }
+  return {
+    work: "", characters: "", costumes: "", styles: ["还原"], style_free: "",
+    location: pref.location || "", model_count: pref.model_count || "单模特",
+    equipment: pref.equipment || "", budget: pref.budget || "",
+    existing_props: "", extra: "",
+  };
+}
+
+function saveAiDraft(draft) {
+  localStorage.setItem("spw_ai_draft", JSON.stringify(draft));
+}
+
+function clearAiCharacterDraft() {
+  const cur = loadAiDraft();
+  saveAiDraft({
+    ...cur,
+    work: "", characters: "", costumes: "", styles: ["还原"],
+    style_free: "", existing_props: "", extra: "",
+  });
+}
+
+function renderAiErrorInModal() {
+  const errEl = $("#ge");
+  if (!errEl) return;
+  if (!aiJob.error) { errEl.textContent = ""; return; }
+  errEl.innerHTML = esc(aiJob.error) + (aiJob.errorCode === "no_api_key"
+    ? ' <a href="#" id="g_toset">前往 API 设置</a>' : "");
+  if ($("#g_toset")) {
+    $("#g_toset").addEventListener("click", ev => {
+      ev.preventDefault();
+      apiSettingsForm(() => aiGenerateForm());
+    });
+  }
+}
+
+function syncAiJobUI() {
+  const sec = aiJob.running ? Math.floor((Date.now() - aiJob.startedAt) / 1000) : 0;
+  const topBtn = $("#aiBtn");
+  if (topBtn) topBtn.textContent = aiJob.running ? `⏳ 生成中 ${sec}s` : "✨ AI 生成";
+  const listBtn = $("#aiGen2");
+  if (listBtn) listBtn.textContent = aiJob.running ? `⏳ AI 生成中 ${sec}s…` : "✨ AI 生成方案";
+  const goBtn = $("#g_go");
+  if (goBtn) {
+    goBtn.disabled = aiJob.running;
+    goBtn.textContent = aiJob.running ? `⏳ AI 策划中… 已耗时 ${sec}s（可关闭后台继续）` : "✨ 开始策划";
+  }
+  const clrBtn = $("#g_clear");
+  if (clrBtn) clrBtn.disabled = aiJob.running;
+  const doneBox = $("#g_last_done");
+  if (doneBox) {
+    if (!aiJob.running && aiJob.lastPlan) {
+      doneBox.innerHTML = `<div class="row" style="margin:6px 0 10px;padding:8px 10px;border-radius:10px;background:var(--bg2,rgba(127,127,127,.08));align-items:center">
+        <span style="font-size:13px">✅ 最近已生成：<b>${esc(aiJob.lastPlan.title || "新方案")}</b></span>
+        <span class="sp"></span>
+        <button class="sm" id="g_open_last" type="button">查看该方案</button>
+      </div>`;
+      $("#g_open_last").addEventListener("click", () => {
+        const pid = aiJob.lastPlan && aiJob.lastPlan.id;
+        closeModal(true);
+        if (pid) openPlan(pid);
+      });
+    } else {
+      doneBox.innerHTML = "";
+    }
+  }
+  renderAiErrorInModal();
+}
+
 function aiGenerateForm() {
   const styleOpts = ["还原", "甜妹", "帅气张力", "电影感", "日系清新", "暗黑战损", "日常氛围"];
-  const pref = JSON.parse(localStorage.getItem("spw_ai_pref") || "{}");
+  const draft = loadAiDraft();
   showModal(`
     <h2>✨ AI 策划完整拍摄方案</h2>
-    <p class="muted">自动生成选景布景、多套造型打光、含景别/曝光参数/引导词的分镜脚本与道具清单。记忆你上次填写的场地与器材，无需重复输入。</p>
+    <p class="muted">自动生成选景布景、多套造型打光、含景别/曝光参数/引导词的分镜脚本与道具清单。草稿与生成进度自动保留，关闭窗口或去改 API 设置也不会丢失。</p>
+    <div id="g_last_done"></div>
     <div class="form-2col">
-      <div>${field("作品名", "g_work", "", 0, "如：鸣潮 / 原神 / 碧蓝档案")}</div>
-      <div>${field("角色 *（多个用逗号分隔）", "g_characters", "", 0, "如：莉莉")}</div>
+      <div>${field("作品名", "g_work", draft.work, 0, "如：鸣潮 / 原神 / 碧蓝档案")}</div>
+      <div>${field("角色 *（多个用逗号分隔）", "g_characters", draft.characters, 0, "如：莉莉")}</div>
     </div>
-    ${field("服装", "g_costumes", "", 0, "如：初始常服 + 轻甲")}
+    ${field("服装", "g_costumes", draft.costumes, 0, "如：初始常服 + 轻甲")}
     <label>想要的风格（每种各出一套）</label>
     <div class="row" style="margin-bottom:6px">
       ${styleOpts.map(st => `<label style="display:inline-flex;gap:5px;align-items:center;margin:2px 8px 2px 0;cursor:pointer">
-        <input type="checkbox" class="g_style" value="${st}" ${st === "还原" ? "checked" : ""}>${st}</label>`).join("")}
+        <input type="checkbox" class="g_style" value="${st}" ${draft.styles.includes(st) ? "checked" : ""}>${st}</label>`).join("")}
     </div>
-    ${field("自定义风格（可留空）", "g_style_free", "", 0, "如：雨夜赛博 / 复古胶片")}
+    ${field("自定义风格（可留空）", "g_style_free", draft.style_free, 0, "如：雨夜赛博 / 复古胶片")}
     <div class="form-2col">
-      <div>${field("拍摄地点 / 场地", "g_location", pref.location || "", 0, "如：本地影棚 / 废墟外景 / 白棚自搭")}</div>
+      <div>${field("拍摄地点 / 场地", "g_location", draft.location, 0, "如：本地影棚 / 废墟外景 / 白棚自搭")}</div>
       <div>
         <label for="g_models">模特人数</label>
         <select id="g_models">
-          ${["单模特", "双模特", "单模特、双模特都拍", "多人团片"].map(v => `<option ${(pref.model_count || "单模特") === v ? "selected" : ""}>${v}</option>`).join("")}
+          ${["单模特", "双模特", "单模特、双模特都拍", "多人团片"].map(v => `<option ${draft.model_count === v ? "selected" : ""}>${v}</option>`).join("")}
         </select>
       </div>
     </div>
     <div class="form-2col">
-      <div>${field("相机镜头与灯光器材", "g_equip", pref.equipment || "", 0, "如：35/85 定焦，2 盏常亮灯 + 1 闪光灯")}</div>
-      <div>${field("模特经验与预算", "g_budget", pref.budget || "", 0, "如：有经验，预算 500 元内")}</div>
+      <div>${field("相机镜头与灯光器材", "g_equip", draft.equipment, 0, "如：35/85 定焦，2 盏常亮灯 + 1 闪光灯")}</div>
+      <div>${field("模特经验与预算", "g_budget", draft.budget, 0, "如：有经验，预算 500 元内")}</div>
     </div>
-    ${field("已有道具（可留空）", "g_props", "", 0, "如：已有假发和武器，其余请 AI 补充")}
-    ${field("其他要求（可留空）", "g_extra", "", 1, "如：偏竖构图适配小红书、突出角色反差感…")}
+    ${field("已有道具（可留空）", "g_props", draft.existing_props, 0, "如：已有假发和武器，其余请 AI 补充")}
+    ${field("其他要求（可留空）", "g_extra", draft.extra, 1, "如：偏竖构图适配小红书、突出角色反差感…")}
     <div class="err" id="ge"></div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="g_go" type="button">✨ 开始策划</button>
       <button id="g_set" type="button">⚙️ API 设置</button>
+      <button id="g_clear" type="button" title="清空当前角色与需求草稿">🗑 清空草稿</button>
       <span class="sp"></span>
-      <button data-close-modal type="button">取消</button>
+      <button data-close-modal type="button">关闭</button>
     </div>
   `, true);
 
-  $("#g_set").addEventListener("click", apiSettingsForm);
+  const readForm = () => ({
+    work: $("#g_work").value, characters: $("#g_characters").value,
+    costumes: $("#g_costumes").value,
+    styles: $$(".g_style:checked").map(x => x.value),
+    style_free: $("#g_style_free").value, location: $("#g_location").value,
+    model_count: $("#g_models").value, equipment: $("#g_equip").value,
+    budget: $("#g_budget").value, existing_props: $("#g_props").value,
+    extra: $("#g_extra").value,
+  });
+  const persistNow = () => saveAiDraft(readForm());
+
+  ["g_work", "g_characters", "g_costumes", "g_style_free", "g_location", "g_models", "g_equip", "g_budget", "g_props", "g_extra"].forEach(id => {
+    const el = $("#" + id);
+    if (el) {
+      el.addEventListener("input", persistNow);
+      el.addEventListener("change", persistNow);
+    }
+  });
+  $$(".g_style").forEach(cb => cb.addEventListener("change", persistNow));
+
+  $("#g_set").addEventListener("click", () => {
+    persistNow();
+    apiSettingsForm(() => aiGenerateForm());
+  });
+  $("#g_clear").addEventListener("click", () => {
+    if (aiJob.running) return;
+    aiJob.error = ""; aiJob.errorCode = ""; aiJob.lastPlan = null;
+    clearAiCharacterDraft();
+    aiGenerateForm();
+    toast("已清空草稿（保留常用场地与器材）");
+  });
   $("#g_go").addEventListener("click", async () => {
-    const btn = $("#g_go");
-    const body = {
-      work: $("#g_work").value, characters: $("#g_characters").value,
-      costumes: $("#g_costumes").value,
-      styles: $$(".g_style:checked").map(x => x.value),
-      style_free: $("#g_style_free").value, location: $("#g_location").value,
-      model_count: $("#g_models").value, equipment: $("#g_equip").value,
-      budget: $("#g_budget").value, existing_props: $("#g_props").value,
-      extra: $("#g_extra").value,
-    };
-    if (!body.characters.trim()) { $("#ge").textContent = "请至少填写一个角色"; return; }
+    if (aiJob.running) return;
+    const body = readForm();
+    saveAiDraft(body);
+    if (!body.characters.trim()) {
+      aiJob.error = "请至少填写一个角色";
+      aiJob.errorCode = "";
+      renderAiErrorInModal();
+      return;
+    }
     localStorage.setItem("spw_ai_pref", JSON.stringify({
       location: body.location, model_count: body.model_count,
       equipment: body.equipment, budget: body.budget,
     }));
-    btn.disabled = true;
-    const t0 = Date.now();
-    const tick = setInterval(() => {
-      const s = Math.floor((Date.now() - t0) / 1000);
-      btn.textContent = `⏳ AI 策划中… 已耗时 ${s}s`;
-    }, 1000);
-    btn.textContent = "⏳ AI 策划中…";
-    $("#ge").textContent = "";
+    aiJob.running = true;
+    aiJob.startedAt = Date.now();
+    aiJob.error = "";
+    aiJob.errorCode = "";
+    if (aiJob.tickId) clearInterval(aiJob.tickId);
+    aiJob.tickId = setInterval(syncAiJobUI, 1000);
+    syncAiJobUI();
     try {
       const d = await api("POST", "/api/ai/generate", body);
-      clearInterval(tick);
-      closeModal();
-      toast("AI 拍摄方案已生成并入库！");
+      clearInterval(aiJob.tickId);
+      aiJob.tickId = null;
+      aiJob.running = false;
+      aiJob.lastPlan = d.plan ? { id: d.plan.id, title: d.plan.title } : null;
+      syncAiJobUI();
+      if (!me) return;
+      if ($("#g_go")) closeModal(true);
+      toast("✨ AI 拍摄方案已生成并入库！");
       curPlan = d.plan;
       renderDetail();
     } catch (e) {
-      clearInterval(tick);
-      $("#ge").innerHTML = esc(e.message) + (e.code === "no_api_key" ? ' <a href="#" id="g_toset">前往 API 设置</a>' : "");
-      if ($("#g_toset")) $("#g_toset").addEventListener("click", ev => { ev.preventDefault(); apiSettingsForm(); });
-      btn.disabled = false;
-      btn.textContent = "✨ 开始策划";
+      clearInterval(aiJob.tickId);
+      aiJob.tickId = null;
+      aiJob.running = false;
+      aiJob.error = e.message;
+      aiJob.errorCode = e.code || "";
+      syncAiJobUI();
+      if (!$("#g_go")) toast("AI 生成失败：" + e.message, true);
     }
   });
+
+  syncAiJobUI();
 }
 
 function aiExpandShotsForm(plan, setObj) {
+  const key = String(setObj.id);
+  const draft = aiExpandDrafts[key] || { count: "4", extra: "" };
   showModal(`
     <h2>✨ AI 续写分镜 · ${esc(setObj.name)}</h2>
     <p class="muted">将基于当前方案人设、打光与已有 ${setObj.shots.length} 张分镜，自动补充不重复的新创意镜头。</p>
     <label for="ex_cnt">补充张数</label>
-    <select id="ex_cnt"><option value="3">3 张</option><option value="4" selected>4 张</option><option value="5">5 张</option></select>
-    ${field("补充方向（可选）", "ex_extra", "", 1, "如：多给几张 85mm 情绪特写和逆光轮廓镜头")}
+    <select id="ex_cnt">
+      ${["3", "4", "5"].map(v => `<option value="${v}" ${String(draft.count) === v ? "selected" : ""}>${v} 张</option>`).join("")}
+    </select>
+    ${field("补充方向（可选）", "ex_extra", draft.extra, 1, "如：多给几张 85mm 情绪特写和逆光轮廓镜头")}
     <div class="err" id="exe"></div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="ex_go" type="button">✨ 生成并追加</button>
@@ -1518,22 +1660,61 @@ function aiExpandShotsForm(plan, setObj) {
       <button data-close-modal type="button">取消</button>
     </div>
   `);
-  $("#ex_set").addEventListener("click", apiSettingsForm);
-  $("#ex_go").addEventListener("click", async () => {
+  const persistEx = () => {
+    aiExpandDrafts[key] = { count: $("#ex_cnt").value, extra: $("#ex_extra").value };
+  };
+  $("#ex_cnt").addEventListener("change", persistEx);
+  $("#ex_extra").addEventListener("input", persistEx);
+
+  const syncExUI = () => {
     const btn = $("#ex_go");
-    btn.disabled = true; btn.textContent = "⏳ 正在续写分镜…";
-    $("#exe").textContent = "";
+    const isThis = aiExpandJob.running && aiExpandJob.setId === setObj.id;
+    if (btn) {
+      btn.disabled = aiExpandJob.running;
+      const sec = isThis ? Math.floor((Date.now() - aiExpandJob.startedAt) / 1000) : 0;
+      btn.textContent = isThis ? `⏳ 正在续写分镜… ${sec}s` : (aiExpandJob.running ? "⏳ 另一套正在续写中…" : "✨ 生成并追加");
+    }
+    const errEl = $("#exe");
+    if (errEl) {
+      errEl.textContent = (aiExpandJob.setId === setObj.id && aiExpandJob.error) ? aiExpandJob.error : "";
+    }
+  };
+  syncExUI();
+
+  $("#ex_set").addEventListener("click", () => {
+    persistEx();
+    apiSettingsForm(() => aiExpandShotsForm(plan, setObj));
+  });
+  $("#ex_go").addEventListener("click", async () => {
+    if (aiExpandJob.running) return;
+    persistEx();
+    aiExpandJob.running = true;
+    aiExpandJob.setId = setObj.id;
+    aiExpandJob.startedAt = Date.now();
+    aiExpandJob.error = "";
+    if (aiExpandJob.tickId) clearInterval(aiExpandJob.tickId);
+    aiExpandJob.tickId = setInterval(syncExUI, 1000);
+    syncExUI();
     try {
       const d = await api("POST", `/api/plans/${plan.id}/sets/${setObj.id}/ai-shots`, {
-        count: +$("#ex_cnt").value, extra: $("#ex_extra").value,
+        count: +aiExpandDrafts[key].count, extra: aiExpandDrafts[key].extra,
       });
-      closeModal();
+      clearInterval(aiExpandJob.tickId);
+      aiExpandJob.tickId = null;
+      aiExpandJob.running = false;
+      delete aiExpandDrafts[key];
+      if (!me) return;
+      if ($("#ex_go")) closeModal(true);
       toast(`已成功追加 ${d.added} 张新分镜！`);
       curPlan = d.plan;
       renderDetail();
     } catch (e) {
-      $("#exe").textContent = e.message;
-      btn.disabled = false; btn.textContent = "✨ 生成并追加";
+      clearInterval(aiExpandJob.tickId);
+      aiExpandJob.tickId = null;
+      aiExpandJob.running = false;
+      aiExpandJob.error = e.message;
+      syncExUI();
+      if (!$("#ex_go")) toast("AI 续写分镜失败：" + e.message, true);
     }
   });
 }
@@ -1747,12 +1928,14 @@ $("#brandHome").addEventListener("click", () => {
 $("#logoutBtn").addEventListener("click", async () => {
   await api("POST", "/api/logout");
   me = null;
+  aiJob.lastPlan = null; aiJob.error = ""; aiJob.errorCode = "";
+  aiExpandDrafts = {}; aiExpandJob.error = "";
   toast("已退出登录");
   renderAuth();
 });
 $("#exportBtn").addEventListener("click", () => openPdfExportModal());
-$("#aiBtn").addEventListener("click", aiGenerateForm);
-$("#apiBtn").addEventListener("click", apiSettingsForm);
+$("#aiBtn").addEventListener("click", () => aiGenerateForm());
+$("#apiBtn").addEventListener("click", () => apiSettingsForm(null));
 
 (async () => {
   initTheme();
