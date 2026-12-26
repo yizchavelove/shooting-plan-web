@@ -46,7 +46,7 @@
 }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; padding: 0; }
+html, body { margin: 0; padding: 0; overscroll-behavior-x: none; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Segoe UI", sans-serif;
   background: var(--bg);
@@ -356,6 +356,7 @@ h3 { font-size: 15.5px; color: var(--ink); margin: 16px 0 8px; display: flex; al
   align-items: flex-start;
   justify-content: center;
   overflow: auto;
+  overscroll-behavior: contain;
   padding: 20px 12px;
   z-index: 50;
 }
@@ -393,7 +394,9 @@ h3 { font-size: 15.5px; color: var(--ink); margin: 16px 0 8px; display: flex; al
   overflow: hidden;
   background: #f4f8f4;
   touch-action: none;
+  overscroll-behavior: none;
   user-select: none;
+  -webkit-user-select: none;
 }
 .diag-canvas-wrap svg { width: 100%; height: auto; display: block; cursor: grab; }
 .diag-inspector {
@@ -422,6 +425,7 @@ h3 { font-size: 15.5px; color: var(--ink); margin: 16px 0 8px; display: flex; al
   color: #f0f6fc;
   z-index: 60;
   overflow: auto;
+  overscroll-behavior-x: none;
   padding: 14px 16px 36px;
 }
 .os-wrap { max-width: 860px; margin: 0 auto; }

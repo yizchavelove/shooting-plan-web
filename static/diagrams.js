@@ -385,6 +385,7 @@
       }
       if (it.kind === "camera") {
         return `<g ${attrs}>${ring}
+          <circle cx="${x}" cy="${y}" r="24" fill="transparent"/>
           <g transform="translate(${x} ${y}) rotate(${ang})">
             <path d="M0 0 L86 -36 L86 36 Z" fill="${dark ? "rgba(143,214,160,0.14)" : "rgba(31,59,92,0.10)"}" stroke="${dark ? "#8fd6a0" : "#1f3b5c"}" stroke-width="1" stroke-dasharray="4 3"/>
             <rect x="-14" y="-10" width="24" height="20" rx="4" fill="${dark ? "#e8f2ff" : "#16283f"}"/>
@@ -395,6 +396,7 @@
       }
       if (it.kind === "reflector") {
         return `<g ${attrs}>${ring}
+          <circle cx="${x}" cy="${y}" r="24" fill="transparent"/>
           <g transform="translate(${x} ${y}) rotate(${ang})">
             <rect x="-4" y="-22" width="8" height="44" rx="4" fill="${esc(col)}" stroke="#7a8c9e" stroke-width="1.5"/>
             <line x1="6" y1="0" x2="26" y2="0" stroke="${esc(col)}" stroke-width="2" stroke-dasharray="3 3"/>
@@ -411,6 +413,7 @@
         ? `<rect x="-5" y="-20" width="10" height="40" rx="5" fill="${esc(col)}" stroke="#fff" stroke-width="1.3"/>`
         : `<circle cx="0" cy="0" r="12" fill="${esc(col)}" stroke="#556" stroke-width="1.3"/>`;
       return `<g ${attrs}>${ring}
+        <circle cx="${x}" cy="${y}" r="24" fill="transparent"/>
         <g transform="translate(${x} ${y}) rotate(${ang})">
           <path d="M6 0 L${coneLen} ${-spread} L${coneLen} ${spread} Z" fill="${esc(col)}" opacity="${dark ? "0.24" : "0.22"}"/>
           <line x1="8" y1="0" x2="${coneLen * 0.85}" y2="0" stroke="${esc(col)}" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.85"/>

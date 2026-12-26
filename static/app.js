@@ -133,7 +133,12 @@ function showNavButtons(loggedIn) {
 function showModal(html, wide = false) {
   $("#modal").innerHTML = `<div class="modal-bg"><div class="modal ${wide ? "wide" : ""}">${html}</div></div>`;
   const bg = $(".modal-bg");
-  bg.addEventListener("click", e => { if (e.target === bg) closeModal(); });
+  let bgDownTarget = null;
+  bg.addEventListener("pointerdown", e => { bgDownTarget = e.target; });
+  bg.addEventListener("click", e => {
+    if (e.target === bg && bgDownTarget === bg) closeModal();
+    bgDownTarget = null;
+  });
   $$("#modal [data-close-modal]").forEach(b => b.addEventListener("click", closeModal));
 }
 function closeModal() { $("#modal").innerHTML = ""; }
@@ -680,24 +685,29 @@ function openDiagramEditor(mode, initialData, plan, onSave) {
     </div>
   `, true);
 
-  // 监听外层容器做指针拖拽，避免重绘 SVG 时丢失 pointermove
+  // 监听外层容器做指针拖拽，避免重绘 SVG 时丢失 pointermove，并阻止浏览器拖拽手势/误关弹窗
   let dragCtx = null;
   const wrapEl = $("#deCanvas");
   function paintCanvasOnly() {
     wrapEl.innerHTML = Diagrams.renderDiagramSVG(state, { interactive: true, selectedId });
   }
+  wrapEl.addEventListener("dragstart", e => e.preventDefault());
+  wrapEl.addEventListener("selectstart", e => e.preventDefault());
   wrapEl.addEventListener("pointerdown", e => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
     const g = e.target.closest("[data-item-id]");
     if (!g) { selectedId = null; paintCanvasOnly(); renderInspector(); return; }
     const id = g.dataset.itemId;
     selectedId = id;
     const item = state.items.find(x => x.id === id);
     if (!item) return;
-    wrapEl.setPointerCapture(e.pointerId);
+    try { wrapEl.setPointerCapture(e.pointerId); } catch (_) {}
     const svg = wrapEl.querySelector("svg");
     const rect = svg.getBoundingClientRect();
     dragCtx = {
-      item, rect,
+      item, rect, pointerId: e.pointerId,
       startX: e.clientX, startY: e.clientY,
       origX: Number(item.x) || 280, origY: Number(item.y) || 160,
     };
@@ -706,13 +716,21 @@ function openDiagramEditor(mode, initialData, plan, onSave) {
   });
   wrapEl.addEventListener("pointermove", e => {
     if (!dragCtx) return;
+    e.preventDefault();
+    e.stopPropagation();
     const dx = (e.clientX - dragCtx.startX) * (560 / dragCtx.rect.width);
     const dy = (e.clientY - dragCtx.startY) * (330 / dragCtx.rect.height);
     dragCtx.item.x = Math.max(24, Math.min(536, Math.round(dragCtx.origX + dx)));
     dragCtx.item.y = Math.max(24, Math.min(298, Math.round(dragCtx.origY + dy)));
     paintCanvasOnly();
   });
-  const stopDrag = () => { dragCtx = null; };
+  const stopDrag = e => {
+    if (!dragCtx) return;
+    if (e && e.pointerId !== undefined) {
+      try { if (wrapEl.hasPointerCapture(e.pointerId)) wrapEl.releasePointerCapture(e.pointerId); } catch (_) {}
+    }
+    dragCtx = null;
+  };
   wrapEl.addEventListener("pointerup", stopDrag);
   wrapEl.addEventListener("pointercancel", stopDrag);
 
