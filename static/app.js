@@ -318,6 +318,46 @@ function renderList() {
 }
 
 /* ---------- 方案详情 ---------- */
+const propFilterState = {};
+
+function getPropFilter(planId) {
+  const k = String(planId);
+  if (!propFilterState[k]) propFilterState[k] = { style: "__all__", includeCommon: false };
+  return propFilterState[k];
+}
+
+function shortStyleTitle(name) {
+  const s = String(name || "").trim();
+  return s.length > 18 ? s.slice(0, 17) + "…" : s;
+}
+
+function propStyleBuckets(plan) {
+  const setNames = (plan.sets || []).map(s => s.name).filter(Boolean);
+  const resolve = pr => {
+    const raw = String(pr.style_tag || "").trim();
+    if (!raw || raw === "通用" || raw === "全部") return "通用";
+    if (setNames.includes(raw)) return raw;
+    const hit = setNames.find(sn => {
+      if (sn.includes(raw)) return true;
+      const core = sn.replace(/^第[一二三四五六七八九十\d]+套\s*[·・:：\-]\s*/, "").split(/[（(]/)[0].trim();
+      return core.length >= 2 && raw.includes(core);
+    });
+    return hit || raw;
+  };
+  const extras = [];
+  (plan.props || []).forEach(pr => {
+    const b = resolve(pr);
+    if (b !== "通用" && !setNames.includes(b) && !extras.includes(b)) extras.push(b);
+  });
+  const styles = [...setNames, ...extras];
+  const counts = { __all__: (plan.props || []).length, 通用: 0 };
+  styles.forEach(st => { counts[st] = 0; });
+  (plan.props || []).forEach(pr => {
+    const b = resolve(pr);
+    counts[b] = (counts[b] || 0) + 1;
+  });
+  return { styles, counts, resolve };
+}
 async function openPlan(id) {
   const d = await api("GET", "/api/plans/" + id);
   curPlan = d.plan;
@@ -486,24 +526,81 @@ function renderDetail() {
   </div>`}
 
   <div class="card">
-    <div class="row">
-      <h3 style="margin:0;flex:1">🎒 道具与筹备清单（${p.prop_done || 0}/${p.prop_total || 0}）</h3>
-    </div>
-    <div style="margin-top:8px">
-      ${p.props.length ? p.props.map(pr => `<div class="prop ${pr.done ? "done" : ""}">
-        <input type="checkbox" data-prop="${pr.id}" ${pr.done ? "checked" : ""} ${readonlyMode ? "disabled" : ""}>
-        <span class="prop-name" style="flex:1">${esc(pr.name)}</span>
-        <span class="tag ${pr.category === "必备" ? "status" : ""}">${esc(pr.category)}</span>
-        ${readonlyMode ? "" : `<button class="sm danger no-print" type="button" data-prop-del="${pr.id}">删</button>`}
-      </div>`).join("") : '<p class="muted">暂无道具记录。</p>'}
-    </div>
-    ${readonlyMode ? "" : `<div class="row no-print" style="margin-top:12px">
-      <input id="newProp" placeholder="输入道具名，回车即可快速添加…" style="flex:1;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
-      <select id="newPropCat" style="padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
-        <option value="必备">必备</option><option value="加分">加分</option><option value="妆造">妆造</option><option value="器材">器材</option>
-      </select>
-      <button class="primary" id="addProp" type="button">＋ 添加</button>
-    </div>`}
+    ${(() => {
+      const pf = getPropFilter(p.id);
+      const { styles, counts, resolve } = propStyleBuckets(p);
+      if (pf.style !== "__all__" && pf.style !== "通用" && !styles.includes(pf.style)) pf.style = "__all__";
+      const allProps = p.props || [];
+      const visibleProps = allProps.filter(pr => {
+        if (pf.style === "__all__") return true;
+        const b = resolve(pr);
+        if (pf.style === "通用") return b === "通用";
+        return b === pf.style || (pf.includeCommon && b === "通用");
+      });
+      const visDone = visibleProps.filter(x => x.done).length;
+      const styleSelectOpts = (curVal) => {
+        const opts = ["通用", ...styles];
+        return opts.map(st => {
+          const val = st === "通用" ? "" : st;
+          const sel = (curVal === "通用" ? "" : curVal) === val ? "selected" : "";
+          return `<option value="${esc(val)}" ${sel}>${esc(st === "通用" ? "📦 通用" : shortStyleTitle(st))}</option>`;
+        }).join("");
+      };
+      const renderPropRow = (pr) => {
+        const b = resolve(pr);
+        return `<div class="prop ${pr.done ? "done" : ""}">
+          <input type="checkbox" data-prop="${pr.id}" ${pr.done ? "checked" : ""} ${readonlyMode ? "disabled" : ""}>
+          <span class="prop-name" style="flex:1">${esc(pr.name)}</span>
+          ${readonlyMode
+            ? `<span class="tag meta">${esc(b === "通用" ? "通用" : shortStyleTitle(b))}</span>`
+            : `<select class="prop-style-sel no-print" data-prop-style="${pr.id}" title="选择所属风格/套系">${styleSelectOpts(b)}</select>`}
+          <span class="tag ${pr.category === "必备" ? "status" : ""}">${esc(pr.category)}</span>
+          ${readonlyMode ? "" : `<button class="sm danger no-print" type="button" data-prop-del="${pr.id}">删</button>`}
+        </div>`;
+      };
+      let listHtml = "";
+      if (!visibleProps.length) {
+        listHtml = `<p class="muted">${allProps.length ? "当前风格分类下暂无道具，可在下方直接添加或切换到「全部」。" : "暂无道具记录。"}</p>`;
+      } else if (pf.style === "__all__" && styles.length > 0 && visibleProps.some(pr => resolve(pr) !== "通用")) {
+        const groupOrder = [...styles, "通用"];
+        listHtml = groupOrder.map(g => {
+          const items = visibleProps.filter(pr => resolve(pr) === g);
+          if (!items.length) return "";
+          const gDone = items.filter(x => x.done).length;
+          return `<div class="prop-group-hd">
+            <span>${g === "通用" ? "📦 通用筹备" : "🎨 " + esc(g)}</span>
+            <span class="sp"></span>
+            <span>${gDone}/${items.length}</span>
+          </div>${items.map(renderPropRow).join("")}`;
+        }).join("");
+      } else {
+        listHtml = visibleProps.map(renderPropRow).join("");
+      }
+      const defaultAddStyle = (pf.style !== "__all__" && pf.style !== "通用") ? pf.style : "";
+      return `
+        <div class="row">
+          <h3 style="margin:0;flex:1">🎒 道具与筹备清单（${pf.style === "__all__" ? `${p.prop_done || 0}/${p.prop_total || 0}` : `${visDone}/${visibleProps.length} · 总 ${p.prop_total || 0}`}）</h3>
+        </div>
+        ${(styles.length > 0 || allProps.length > 0) ? `<div class="prop-style-bar no-print">
+          <button type="button" class="sm chip ${pf.style === "__all__" ? "on" : ""}" data-prop-filter="__all__">全部 (${counts.__all__})</button>
+          <button type="button" class="sm chip ${pf.style === "通用" ? "on" : ""}" data-prop-filter="通用">通用 (${counts["通用"] || 0})</button>
+          ${styles.map(st => `<button type="button" class="sm chip ${pf.style === st ? "on" : ""}" data-prop-filter="${esc(st)}" title="${esc(st)}">${esc(shortStyleTitle(st))} (${counts[st] || 0})</button>`).join("")}
+          ${(pf.style !== "__all__" && pf.style !== "通用" && (counts["通用"] || 0) > 0)
+            ? `<label style="display:inline-flex;gap:4px;align-items:center;font-size:12px;color:var(--muted);margin-left:4px;cursor:pointer"><input type="checkbox" id="propIncCommon" ${pf.includeCommon ? "checked" : ""}>含通用 (${counts["通用"]})</label>`
+            : ""}
+        </div>` : ""}
+        <div style="margin-top:4px">${listHtml}</div>
+        ${readonlyMode ? "" : `<div class="row no-print" style="margin-top:12px">
+          <input id="newProp" placeholder="输入道具名，回车即可快速添加…" style="flex:1;min-width:160px;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
+          <select id="newPropStyle" title="归属风格/套系" style="max-width:190px;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
+            ${styleSelectOpts(defaultAddStyle || "通用")}
+          </select>
+          <select id="newPropCat" style="padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
+            <option value="必备">必备</option><option value="加分">加分</option><option value="妆造">妆造</option><option value="器材">器材</option>
+          </select>
+          <button class="primary" id="addProp" type="button">＋ 添加</button>
+        </div>`}`;
+    })()}
   </div>
 
   ${(p.order_desc || p.pitfalls || p.notes) ? `<div class="card">
@@ -572,6 +669,15 @@ function renderDetail() {
     renderDetail();
   }));
 
+  $$("[data-prop-filter]").forEach(b => b.addEventListener("click", () => {
+    getPropFilter(p.id).style = b.dataset.propFilter;
+    renderDetail();
+  }));
+  if ($("#propIncCommon")) $("#propIncCommon").addEventListener("change", e => {
+    getPropFilter(p.id).includeCommon = e.target.checked;
+    renderDetail();
+  });
+
   if (readonlyMode) return;
 
   if ($("#addSet")) $("#addSet").addEventListener("click", () => setForm(null));
@@ -580,7 +686,11 @@ function renderDetail() {
   const addPropFn = async () => {
     const name = $("#newProp").value.trim();
     if (!name) return;
-    await api("POST", `/api/plans/${p.id}/props`, { name, category: $("#newPropCat").value });
+    await api("POST", `/api/plans/${p.id}/props`, {
+      name,
+      category: $("#newPropCat").value,
+      style_tag: $("#newPropStyle") ? $("#newPropStyle").value : "",
+    });
     toast("道具已添加");
     reload();
   };
@@ -589,6 +699,11 @@ function renderDetail() {
 
   $$("[data-prop]").forEach(c => c.addEventListener("change", async () => {
     await api("PUT", "/api/props/" + c.dataset.prop, { done: c.checked });
+    reload();
+  }));
+  $$("[data-prop-style]").forEach(sel => sel.addEventListener("change", async () => {
+    await api("PUT", "/api/props/" + sel.dataset.propStyle, { style_tag: sel.value });
+    toast("已更新道具所属风格");
     reload();
   }));
   $$("[data-prop-del]").forEach(b => b.addEventListener("click", async () => {
@@ -847,7 +962,7 @@ function openDiagramEditor(mode, initialData, plan, onSave) {
 /* ---------- 现场模式 Pro（逐镜专注卡 / 防熄屏 / 计时 / 快捷抽屉 / 手势键盘） ---------- */
 let osState = {
   active: false, setIdx: 0, shotIdx: 0, view: "deck", onlyUndone: false,
-  drawer: null, startTs: 0, timerId: null, wakeLock: null, keyHandler: null,
+  drawer: null, propStyle: "__all__", startTs: 0, timerId: null, wakeLock: null, keyHandler: null,
 };
 
 async function toggleWakeLock(enable) {
@@ -891,7 +1006,7 @@ function exitOnsite() {
 function openOnsite(setIdx = 0) {
   osState = {
     active: true, setIdx, shotIdx: 0, view: "deck", onlyUndone: false,
-    drawer: null, startTs: Date.now(), timerId: null, wakeLock: null, keyHandler: null,
+    drawer: null, propStyle: "__all__", startTs: Date.now(), timerId: null, wakeLock: null, keyHandler: null,
   };
   osState.keyHandler = e => {
     if (!osState.active) return;
@@ -958,11 +1073,29 @@ function renderOnsite() {
       ${p.set_desc ? `<p style="margin:8px 0 0;font-size:14px;opacity:.9">${esc(p.set_desc)}</p>` : ""}
     </div>`;
   } else if (osState.drawer === "props") {
+    const { styles, resolve } = propStyleBuckets(p);
+    const curSetName = s ? s.name : "";
+    const osStyle = osState.propStyle || "__all__";
+    const osProps = (p.props || []).filter(pr => {
+      if (osStyle === "__all__") return true;
+      const b = resolve(pr);
+      if (osStyle === "__cur__") return b === curSetName || b === "通用";
+      return b === osStyle;
+    });
     drawerHtml = `<div class="os-drawer">
-      <div class="row" style="margin-bottom:8px"><b>🎒 道具清单（${p.props.filter(x => x.done).length}/${p.props.length}）</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
-      ${p.props.map(pr => `<div style="padding:5px 0;border-bottom:1px dashed rgba(255,255,255,0.12);font-size:15px">
-        ${pr.done ? "✅ " : "⬜ "}${esc(pr.name)} <span style="opacity:.65;font-size:12px">(${esc(pr.category)})</span>
-      </div>`).join("") || '<p style="opacity:.7">无道具记录</p>'}
+      <div class="row" style="margin-bottom:8px"><b>🎒 道具清单（${osProps.filter(x => x.done).length}/${osProps.length}）</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
+      ${styles.length ? `<div class="row" style="margin-bottom:8px;gap:6px">
+        <button class="sm ${osStyle === "__all__" ? "mint" : "ghost"}" data-os-pstyle="__all__">全部</button>
+        ${curSetName ? `<button class="sm ${osStyle === "__cur__" ? "mint" : "ghost"}" data-os-pstyle="__cur__">当前套+通用</button>` : ""}
+        <button class="sm ${osStyle === "通用" ? "mint" : "ghost"}" data-os-pstyle="通用">通用</button>
+        ${styles.map(st => `<button class="sm ${osStyle === st ? "mint" : "ghost"}" data-os-pstyle="${esc(st)}">${esc(shortStyleTitle(st))}</button>`).join("")}
+      </div>` : ""}
+      ${osProps.map(pr => {
+        const b = resolve(pr);
+        return `<div style="padding:5px 0;border-bottom:1px dashed rgba(255,255,255,0.12);font-size:15px">
+          ${pr.done ? "✅ " : "⬜ "}${esc(pr.name)} <span style="opacity:.65;font-size:12px">(${esc(pr.category)}${b !== "通用" ? " · " + esc(shortStyleTitle(b)) : ""})</span>
+        </div>`;
+      }).join("") || '<p style="opacity:.7">该风格下暂无道具</p>'}
     </div>`;
   }
 
@@ -1056,6 +1189,10 @@ function renderOnsite() {
   }));
   el.querySelectorAll("[data-os-drawer]").forEach(b => b.addEventListener("click", () => {
     osState.drawer = osState.drawer === b.dataset.osDrawer ? null : b.dataset.osDrawer;
+    renderOnsite();
+  }));
+  el.querySelectorAll("[data-os-pstyle]").forEach(b => b.addEventListener("click", () => {
+    osState.propStyle = b.dataset.osPstyle;
     renderOnsite();
   }));
   el.querySelectorAll("[data-os-done]").forEach(b => b.addEventListener("click", async () => {
@@ -1996,12 +2133,30 @@ function buildPdfPlanHtml(p, opts) {
       <div class="grid">${p.loose_shots.map(renderPdfShot).join("")}</div>
     </div>` : ""}
 
-    ${(opts.props && p.props && p.props.length) ? `<div class="pdf-block card">
-      <div class="pdf-section-title" style="margin-top:0">道具与筹备清单（${p.props.length} 项）</div>
-      <div class="pdf-props">
-        ${p.props.map(pr => `<div class="pdf-prop-item">${pr.done ? "☑" : "☐"} ${esc(pr.name)} <span class="muted">(${esc(pr.category)})</span></div>`).join("")}
-      </div>
-    </div>` : ""}
+    ${(opts.props && p.props && p.props.length) ? (() => {
+      const { styles, resolve } = propStyleBuckets(p);
+      const hasGroups = styles.length > 0 && p.props.some(pr => resolve(pr) !== "通用");
+      if (!hasGroups) {
+        return `<div class="pdf-block card">
+          <div class="pdf-section-title" style="margin-top:0">道具与筹备清单（${p.props.length} 项）</div>
+          <div class="pdf-props">
+            ${p.props.map(pr => `<div class="pdf-prop-item">${pr.done ? "☑" : "☐"} ${esc(pr.name)} <span class="muted">(${esc(pr.category)})</span></div>`).join("")}
+          </div>
+        </div>`;
+      }
+      const groups = [...styles, "通用"].map(g => {
+        const items = p.props.filter(pr => resolve(pr) === g);
+        if (!items.length) return "";
+        return `<div style="margin-top:8px">
+          <div style="font-size:12px;font-weight:700;color:#4a6075;margin-bottom:4px">${g === "通用" ? "通用筹备" : esc(g)}（${items.length}）</div>
+          <div class="pdf-props">${items.map(pr => `<div class="pdf-prop-item">${pr.done ? "☑" : "☐"} ${esc(pr.name)} <span class="muted">(${esc(pr.category)})</span></div>`).join("")}</div>
+        </div>`;
+      }).join("");
+      return `<div class="pdf-block card">
+        <div class="pdf-section-title" style="margin-top:0">道具与筹备清单（按风格分类 · ${p.props.length} 项）</div>
+        ${groups}
+      </div>`;
+    })() : ""}
 
     ${(opts.notes && (p.order_desc || p.pitfalls || p.notes)) ? `<div class="card">
       ${p.order_desc ? `<div class="pdf-block"><div class="pdf-section-title" style="margin-top:0">拍摄顺序</div><pre class="wrap">${esc(p.order_desc)}</pre></div>` : ""}

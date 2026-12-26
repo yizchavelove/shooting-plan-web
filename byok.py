@@ -620,7 +620,7 @@ def build_prompt(form):
                 "pose_type": "|".join(POSE_TYPES) + " 之一",
             }],
         }],
-        "props": [{"name": "道具名", "category": "必备或加分"}],
+        "props": [{"name": "道具名", "category": "必备或加分", "style": "所属风格名（与对应套系风格一致，跨套共用填 通用）"}],
     }
     lines = [
         "请为下面的角色拍摄需求策划一套完整的 cosplay 拍摄方案。",
@@ -647,7 +647,7 @@ def build_prompt(form):
         "2. 每种风格一套（sets 里每套对应一种风格），每套 4-5 张分镜，涵盖全景/半身/特写节奏；"
         "每张写清景别、画幅、焦段、机位、曝光参考参数、构图、模特姿势、引导词和预计耗时（分钟）。",
         "3. 打光要写清每盏灯的位置、方向、色温，贴合用户器材；没有的器材不要假设有。",
-        "4. 道具清单分「必备/加分」，只列能买到/借到/打印自制的。",
+        "4. 道具清单分「必备/加分」，每项标明所属 style（对应套系风格名，多套共用填「通用」），只列能买到/借到/打印自制的。",
         "5. 多角色时写清角色区分要点与固定站位；单人角色请把 pose_type 优先设为 single 或对应动作。",
         "6. 安全红线：如果角色是未成年或学生设定，绝对不得生成性感、性化、擦边的"
         "风格、姿势、服装改动或引导词；用户要求的风格里如有这类词，自动替换为"
@@ -910,12 +910,14 @@ def clean_generated_plan(data, form):
         if isinstance(pr, dict):
             name = _clean_str(pr.get("name"), 80)
             cat = pr.get("category")
+            st = _clean_str(pr.get("style_tag") or pr.get("style"), 60)
         else:
-            name, cat = _clean_str(pr, 80), "必备"
+            name, cat, st = _clean_str(pr, 80), "必备", ""
         if name:
             props.append({
                 "name": name,
-                "category": cat if cat in ("必备", "加分") else "必备",
+                "category": cat if cat in ("必备", "加分", "妆造", "器材") else "必备",
+                "style_tag": "" if st in ("", "通用", "全部") else st,
             })
     return {
         "title": title,

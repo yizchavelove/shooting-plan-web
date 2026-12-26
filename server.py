@@ -131,6 +131,7 @@ def init_db():
         plan_id INTEGER NOT NULL REFERENCES plans(id) ON DELETE CASCADE,
         user_id INTEGER NOT NULL,
         name TEXT NOT NULL, category TEXT DEFAULT '必备',
+        style_tag TEXT DEFAULT '',
         done INTEGER DEFAULT 0, sort INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS api_settings(
         user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -173,6 +174,8 @@ def init_db():
         ("ref_image", "TEXT DEFAULT ''"),
     ]:
         _ensure_column(conn, "shots", col, col_def)
+
+    _ensure_column(conn, "props", "style_tag", "TEXT DEFAULT ''")
 
     conn.executescript("""
     CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);
@@ -394,17 +397,23 @@ def insert_full_plan(conn, user_id, p):
     raw_props = p.get("props") if isinstance(p.get("props"), list) else []
     for i, pr in enumerate(raw_props[:100]):
         if isinstance(pr, (tuple, list)) and len(pr) >= 2:
-            name, cat, done = clean_str(pr[0], 80), clean_str(pr[1], 20) or "必备", 0
+            name = clean_str(pr[0], 80)
+            cat = clean_str(pr[1], 20) or "必备"
+            st = clean_str(pr[2], 60) if len(pr) >= 3 else ""
+            done = 0
         elif isinstance(pr, dict):
             name = clean_str(pr.get("name"), 80)
             cat = clean_str(pr.get("category"), 20) or "必备"
+            st = clean_str(pr.get("style_tag") or pr.get("style"), 60)
             done = 1 if pr.get("done") else 0
         else:
             continue
+        if st in ("通用", "全部"):
+            st = ""
         if name:
             conn.execute(
-                "INSERT INTO props(plan_id,user_id,name,category,done,sort) VALUES(?,?,?,?,?,?)",
-                (plan_id, user_id, name, cat, done, i),
+                "INSERT INTO props(plan_id,user_id,name,category,style_tag,done,sort) VALUES(?,?,?,?,?,?,?)",
+                (plan_id, user_id, name, cat, st, done, i),
             )
     return plan_id
 
@@ -1384,11 +1393,14 @@ class Handler(BaseHTTPRequestHandler):
         if not self._own_plan(conn, plan_id, user["id"]):
             conn.close()
             return self.send_json({"error": "方案不存在"}, 404)
+        style_tag = clean_str(data.get("style_tag"), 60)
+        if style_tag in ("通用", "全部"):
+            style_tag = ""
         sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM props WHERE plan_id=?",
                             (plan_id,)).fetchone()["s"]
         cur = conn.execute(
-            "INSERT INTO props(plan_id,user_id,name,category,sort) VALUES(?,?,?,?,?)",
-            (plan_id, user["id"], name, clean_str(data.get("category"), 20) or "必备", sort))
+            "INSERT INTO props(plan_id,user_id,name,category,style_tag,sort) VALUES(?,?,?,?,?,?)",
+            (plan_id, user["id"], name, clean_str(data.get("category"), 20) or "必备", style_tag, sort))
         self._touch_plan(conn, plan_id)
         conn.commit()
         pid = cur.lastrowid
@@ -1408,10 +1420,17 @@ class Handler(BaseHTTPRequestHandler):
         if not row:
             conn.close()
             return self.send_json({"error": "不存在"}, 404)
+        if "style_tag" in data:
+            st = clean_str(data.get("style_tag"), 60)
+            if st in ("通用", "全部"):
+                st = ""
+        else:
+            st = row["style_tag"] or ""
         conn.execute(
-            "UPDATE props SET name=?,category=?,done=? WHERE id=? AND user_id=?",
+            "UPDATE props SET name=?,category=?,style_tag=?,done=? WHERE id=? AND user_id=?",
             (clean_str(data.get("name", row["name"]), 80) or row["name"],
              clean_str(data.get("category", row["category"]), 20) or "必备",
+             st,
              1 if data.get("done", row["done"]) else 0, prop_id, user["id"]))
         self._touch_plan(conn, row["plan_id"])
         conn.commit()
@@ -1795,8 +1814,8 @@ class Handler(BaseHTTPRequestHandler):
                 if key and key not in exist_names:
                     exist_names.add(key)
                     conn.execute(
-                        "INSERT INTO props(plan_id,user_id,name,category,done,sort) VALUES(?,?,?,?,0,?)",
-                        (plan_id, user["id"], pr["name"], pr["category"], prop_sort))
+                        "INSERT INTO props(plan_id,user_id,name,category,style_tag,done,sort) VALUES(?,?,?,?,?,0,?)",
+                        (plan_id, user["id"], pr["name"], pr["category"], clean_str(new_set["name"], 60), prop_sort))
                     prop_sort += 1
                     added_props += 1
         self._touch_plan(conn, plan_id)
