@@ -141,6 +141,15 @@ def init_db():
         key_enc TEXT,
         key_last4 TEXT DEFAULT '',
         updated_at INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS api_provider_keys(
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        provider TEXT NOT NULL,
+        base_url TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        key_enc TEXT,
+        key_last4 TEXT DEFAULT '',
+        updated_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(user_id, provider));
     CREATE TABLE IF NOT EXISTS ai_usage(
         user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         day TEXT NOT NULL,
@@ -176,6 +185,13 @@ def init_db():
         _ensure_column(conn, "shots", col, col_def)
 
     _ensure_column(conn, "props", "style_tag", "TEXT DEFAULT ''")
+
+    # 非破坏性迁移：将历史单平台 api_settings 的 Key 自动归入对应平台的独立记录
+    conn.execute(
+        "INSERT OR IGNORE INTO api_provider_keys(user_id,provider,base_url,model,key_enc,key_last4,updated_at) "
+        "SELECT user_id,provider,base_url,model,key_enc,key_last4,updated_at "
+        "FROM api_settings WHERE key_enc IS NOT NULL AND key_enc!=''"
+    )
 
     conn.executescript("""
     CREATE INDEX IF NOT EXISTS idx_plans_user ON plans(user_id);
@@ -1453,26 +1469,51 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
         return self.send_json({"ok": True})
 
-    # ----- API 设置（BYOK） -----
+    # ----- API 设置（BYOK：每个平台独立加密保存 Key 与配置） -----
     def _settings_view(self, conn, user_id):
         row = conn.execute("SELECT * FROM api_settings WHERE user_id=?",
                            (user_id,)).fetchone()
+        prows = conn.execute(
+            "SELECT * FROM api_provider_keys WHERE user_id=? ORDER BY updated_at DESC",
+            (user_id,)).fetchall()
         today = time.strftime("%Y-%m-%d")
         used = conn.execute("SELECT count FROM ai_usage WHERE user_id=? AND day=?",
                             (user_id, today)).fetchone()
+        providers = {}
+        for pr in prows:
+            providers[pr["provider"]] = {
+                "provider": pr["provider"],
+                "base_url": pr["base_url"],
+                "model": pr["model"],
+                "has_key": bool(pr["key_enc"]),
+                "key_masked": ("••••" + pr["key_last4"]) if pr["key_enc"] else "",
+            }
+        # 兼容旧库未触发回填的极端情况
+        if row and row["provider"] not in providers and row["key_enc"]:
+            providers[row["provider"]] = {
+                "provider": row["provider"],
+                "base_url": row["base_url"],
+                "model": row["model"],
+                "has_key": True,
+                "key_masked": "••••" + row["key_last4"],
+            }
         view = {
             "presets": byok.PROVIDER_PRESETS,
             "daily_limit": AI_DAILY_LIMIT,
             "used_today": used["count"] if used else 0,
             "settings": None,
+            "providers": providers,
         }
         if row:
+            saved_active = providers.get(row["provider"])
+            has_k = bool(saved_active["has_key"]) if saved_active else bool(row["key_enc"])
+            masked = saved_active["key_masked"] if saved_active else (("••••" + row["key_last4"]) if row["key_enc"] else "")
             view["settings"] = {
                 "provider": row["provider"],
                 "base_url": row["base_url"],
                 "model": row["model"],
-                "has_key": bool(row["key_enc"]),
-                "key_masked": ("••••" + row["key_last4"]) if row["key_enc"] else "",
+                "has_key": has_k,
+                "key_masked": masked,
             }
         return view
 
@@ -1509,37 +1550,61 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return self.send_json({"error": e.message, "code": e.code}, e.status)
         new_key = str(data.get("api_key") or "").strip()
-        row = conn.execute("SELECT * FROM api_settings WHERE user_id=?",
-                           (user["id"],)).fetchone()
+        prow = conn.execute(
+            "SELECT * FROM api_provider_keys WHERE user_id=? AND provider=?",
+            (user["id"], provider)).fetchone()
+        active_row = conn.execute("SELECT * FROM api_settings WHERE user_id=?",
+                                  (user["id"],)).fetchone()
         if new_key:
             if len(new_key) > 500:
                 conn.close()
                 return self.send_json({"error": "API Key 太长，请确认没贴错"}, 400)
             key_enc = byok.encrypt_key(new_key, DB_PATH)
             key_last4 = new_key[-4:]
-        elif row and row["key_enc"]:
-            key_enc, key_last4 = row["key_enc"], row["key_last4"]
+        elif prow and prow["key_enc"]:
+            key_enc, key_last4 = prow["key_enc"], prow["key_last4"]
+        elif active_row and active_row["provider"] == provider and active_row["key_enc"]:
+            key_enc, key_last4 = active_row["key_enc"], active_row["key_last4"]
         else:
             conn.close()
-            return self.send_json({"error": "请填写 API Key（保存后只显示末 4 位）"}, 400)
+            label = byok.PROVIDER_PRESETS[provider]["label"]
+            return self.send_json(
+                {"error": f"请填写「{label}」的 API Key（每个平台独立保存，保存后只显示末 4 位）"}, 400)
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO api_provider_keys(user_id,provider,base_url,model,key_enc,key_last4,updated_at) "
+            "VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id,provider) DO UPDATE SET "
+            "base_url=excluded.base_url,model=excluded.model,key_enc=excluded.key_enc,"
+            "key_last4=excluded.key_last4,updated_at=excluded.updated_at",
+            (user["id"], provider, base_url, model, key_enc, key_last4, now))
         conn.execute(
             "INSERT INTO api_settings(user_id,provider,base_url,model,key_enc,key_last4,updated_at) "
             "VALUES(?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET provider=excluded.provider,"
             "base_url=excluded.base_url,model=excluded.model,key_enc=excluded.key_enc,"
             "key_last4=excluded.key_last4,updated_at=excluded.updated_at",
-            (user["id"], provider, base_url, model, key_enc, key_last4, int(time.time())))
+            (user["id"], provider, base_url, model, key_enc, key_last4, now))
         conn.commit()
         view = self._settings_view(conn, user["id"])
         conn.close()
         return self.send_json(view)
 
     def api_delete_api_key(self):
+        qs = parse_qs(urlparse(self.path).query)
+        target_provider = clean_str((qs.get("provider") or [""])[0], 24)
         conn = db()
         user = self.require_user(conn)
         if not user:
             return conn.close()
-        conn.execute("UPDATE api_settings SET key_enc=NULL,key_last4='',updated_at=? "
-                     "WHERE user_id=?", (int(time.time()), user["id"]))
+        row = conn.execute("SELECT * FROM api_settings WHERE user_id=?",
+                           (user["id"],)).fetchone()
+        if not target_provider and row:
+            target_provider = row["provider"]
+        if target_provider:
+            conn.execute("DELETE FROM api_provider_keys WHERE user_id=? AND provider=?",
+                         (user["id"], target_provider))
+            if row and row["provider"] == target_provider:
+                conn.execute("UPDATE api_settings SET key_enc=NULL,key_last4='',updated_at=? "
+                             "WHERE user_id=?", (int(time.time()), user["id"]))
         conn.commit()
         view = self._settings_view(conn, user["id"])
         conn.close()
@@ -1558,10 +1623,16 @@ class Handler(BaseHTTPRequestHandler):
                           400, "no_api_key")
         api_key = str(data.get("api_key") or "").strip()
         if not api_key:
-            if row and row["key_enc"]:
+            prow = conn.execute(
+                "SELECT key_enc FROM api_provider_keys WHERE user_id=? AND provider=?",
+                (user_id, provider)).fetchone()
+            if prow and prow["key_enc"]:
+                api_key = byok.decrypt_key(prow["key_enc"], DB_PATH)
+            elif row and row["provider"] == provider and row["key_enc"]:
                 api_key = byok.decrypt_key(row["key_enc"], DB_PATH)
             else:
-                raise AIError("还没设置 API Key，请先到「API 设置」填入你自己的 Key。",
+                label = byok.PROVIDER_PRESETS.get(provider, {}).get("label", provider)
+                raise AIError(f"当前平台「{label}」尚未保存 API Key，请填入该平台的 Key。",
                               400, "no_api_key")
         return provider, base_url, model, api_key
 

@@ -1461,42 +1461,54 @@ function setForm(s) {
   });
 }
 
-/* ---------- API 设置（BYOK） ---------- */
+/* ---------- API 设置（BYOK：每个平台独立加密保存 Key 与配置） ---------- */
 let apiPresets = {};
-async function apiSettingsForm(onBack = null) {
+async function apiSettingsForm(onBack = null, initialProvider = null) {
   const backCb = typeof onBack === "function" ? onBack : null;
   let d;
   try { d = await api("GET", "/api/settings/api"); } catch (e) { toast(e.message, true); return; }
   apiPresets = d.presets;
+  const savedProviders = d.providers || {};
   const defaultProv = apiPresets.deepseek ? "deepseek" : Object.keys(apiPresets)[0];
-  const cur = d.settings || {
-    provider: defaultProv, base_url: apiPresets[defaultProv].base_url,
-    model: apiPresets[defaultProv].model, has_key: false, key_masked: "",
-  };
-  if (!apiPresets[cur.provider]) cur.provider = defaultProv;
+  const activeProv = (d.settings && apiPresets[d.settings.provider]) ? d.settings.provider : defaultProv;
+  const selectedProv = (initialProvider && apiPresets[initialProvider]) ? initialProvider : activeProv;
+  const savedKeysList = Object.entries(savedProviders).filter(([k, v]) => apiPresets[k] && v && v.has_key);
+
   showModal(`
     <h2>⚙️ API 设置（自带 Key / BYOK）</h2>
-    <p class="muted">AI 生成使用你自己的 API Key，费用记在你自己的服务商账户上。Key 经服务端主密钥加密存库，绝不回传明文。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次。</p>
+    <p class="muted">每个平台独立加密保存各自的 API Key、Base URL 与模型，切换平台互不覆盖、绝不混用。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次。</p>
+    ${savedKeysList.length ? `<div class="row" style="margin:6px 0 10px;gap:6px;align-items:center">
+      <span class="muted" style="font-size:12px">已存 Key 平台：</span>
+      ${savedKeysList.map(([k, v]) => {
+        const shortLbl = (apiPresets[k].label || k).split(/[（(]/)[0].trim();
+        const isAct = d.settings && d.settings.provider === k && d.settings.has_key;
+        return `<button type="button" class="sm chip ${selectedProv === k ? "on" : ""}" data-quick-prov="${esc(k)}" title="切换到 ${esc(apiPresets[k].label)}">${esc(shortLbl)} ${esc(v.key_masked)}${isAct ? " · 当前" : ""}</button>`;
+      }).join("")}
+    </div>` : ""}
     <label for="a_provider">服务商（共 ${Object.keys(apiPresets).length} 家官方最新端点，支持国内直连与海外平台）</label>
     <select id="a_provider">
-      ${Object.entries(apiPresets).map(([v, pr]) => `<option value="${v}" ${cur.provider === v ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
+      ${Object.entries(apiPresets).map(([v, pr]) => {
+        const sp = savedProviders[v];
+        const mark = (sp && sp.has_key) ? ` · ✓ 已存Key (${sp.key_masked})` : "";
+        return `<option value="${v}" ${selectedProv === v ? "selected" : ""}>${esc(pr.label + mark)}</option>`;
+      }).join("")}
     </select>
     <div id="a_tip" class="muted" style="margin:6px 0 4px;color:var(--accent);font-size:12.5px"></div>
-    ${field("Base URL（须 https://，粘贴完整端点会自动规范化）", "a_base", cur.base_url)}
+    ${field("Base URL（须 https://，粘贴完整端点会自动规范化）", "a_base", "")}
     <label for="a_model">模型名（可手动输入、点下方推荐模型，或拉取当前账号真实可用模型）</label>
     <div class="row">
-      <input id="a_model" value="${esc(cur.model)}" style="flex:1">
+      <input id="a_model" value="" style="flex:1">
       <button id="a_fetchModels" type="button" title="调用当前平台官方 /models 接口实时查询可用模型">🔍 拉取可用模型</button>
     </div>
     <div id="a_modelChips" class="row" style="margin-top:7px;max-height:120px;overflow:auto"></div>
-    <label for="a_key">API Key${cur.has_key ? `（已保存 ${esc(cur.key_masked)}，留空保持不变）` : ""}</label>
-    <input id="a_key" type="password" autocomplete="off" placeholder="${cur.has_key ? "留空不更换，填新 Key 则替换" : "粘贴你的 API Key"}">
+    <label for="a_key" id="a_key_label">API Key</label>
+    <input id="a_key" type="password" autocomplete="off" placeholder="粘贴该平台的 API Key">
     <div class="err" id="ae2"></div>
     <div id="a_msg" style="color:var(--accent);font-size:13.5px;min-height:18px"></div>
     <div class="row" style="margin-top:12px">
-      <button class="primary" id="a_save" type="button">💾 保存设置</button>
+      <button class="primary" id="a_save" type="button">💾 保存并启用</button>
       <button id="a_test" type="button">🔌 测试连接</button>
-      ${cur.has_key ? '<button class="danger" id="a_del" type="button">删除 Key</button>' : ""}
+      <button class="danger" id="a_del" type="button" style="display:none">删除此平台 Key</button>
       <span class="sp"></span>
       <button data-close-modal type="button">${backCb ? "← 返回 AI 生成" : "关闭"}</button>
     </div>
@@ -1517,22 +1529,38 @@ async function apiSettingsForm(onBack = null) {
       toast("已选择模型：" + b.dataset.pickModel);
     }));
   }
-  function syncProviderInfo(provKey) {
+  function syncProviderUI(provKey) {
     const pr = apiPresets[provKey] || {};
+    const sp = savedProviders[provKey] || null;
+    const isAct = d.settings && d.settings.provider === provKey;
+    const baseVal = (sp && sp.base_url) || (isAct && d.settings.base_url) || pr.base_url || "";
+    const modelVal = (sp && sp.model) || (isAct && d.settings.model) || pr.model || "";
+    const hasKey = !!(sp && sp.has_key);
+    const keyMasked = hasKey ? sp.key_masked : "";
+
+    $("#a_provider").value = provKey;
+    $("#a_base").value = baseVal;
+    $("#a_model").value = modelVal;
+    $("#a_key").value = "";
+    $("#a_key_label").textContent = hasKey
+      ? `API Key（当前平台已保存 ${keyMasked}，留空保持不变）`
+      : "API Key（当前平台未保存 Key，请填写）";
+    $("#a_key").placeholder = hasKey
+      ? "留空继续使用当前平台已保存的 Key，填新 Key 则替换"
+      : `粘贴「${(pr.label || provKey).split(/[（(]/)[0].trim()}」的 API Key`;
+    const delBtn = $("#a_del");
+    if (delBtn) delBtn.style.display = hasKey ? "" : "none";
     const docLink = pr.doc_url ? ` · <a href="${esc(pr.doc_url)}" target="_blank" rel="noopener">官方文档 ↗</a>` : "";
     $("#a_tip").innerHTML = (pr.tip ? "💡 " + esc(pr.tip) : "") + docLink;
     renderModelChips(pr.models || [], "官方推荐：");
+    $$("[data-quick-prov]").forEach(b => b.classList.toggle("on", b.dataset.quickProv === provKey));
+    $("#ae2").textContent = "";
+    $("#a_msg").textContent = "";
   }
-  syncProviderInfo(cur.provider);
+  syncProviderUI(selectedProv);
 
-  $("#a_provider").addEventListener("change", e => {
-    const pr = apiPresets[e.target.value];
-    if (pr) {
-      $("#a_base").value = pr.base_url;
-      $("#a_model").value = pr.model;
-      syncProviderInfo(e.target.value);
-    }
-  });
+  $("#a_provider").addEventListener("change", e => syncProviderUI(e.target.value));
+  $$("[data-quick-prov]").forEach(b => b.addEventListener("click", () => syncProviderUI(b.dataset.quickProv)));
   $("#a_fetchModels").addEventListener("click", async () => {
     const b = $("#a_fetchModels");
     b.disabled = true; b.textContent = "拉取中…";
@@ -1550,13 +1578,15 @@ async function apiSettingsForm(onBack = null) {
   });
   $("#a_save").addEventListener("click", async () => {
     $("#ae2").textContent = ""; $("#a_msg").textContent = "";
+    const curProv = $("#a_provider").value;
     try {
       await api("PUT", "/api/settings/api", vals());
       if (aiJob.errorCode === "no_api_key") { aiJob.error = ""; aiJob.errorCode = ""; }
       if (aiSetJob.errorCode === "no_api_key") { aiSetJob.error = ""; aiSetJob.errorCode = ""; }
       if (aiExpandJob.errorCode === "no_api_key") { aiExpandJob.error = ""; aiExpandJob.errorCode = ""; }
-      $("#a_msg").textContent = "✅ 已加密保存。";
-      setTimeout(() => { if ($("#a_save")) apiSettingsForm(backCb); }, 600);
+      const shortLbl = ((apiPresets[curProv] && apiPresets[curProv].label) || curProv).split(/[（(]/)[0].trim();
+      $("#a_msg").textContent = `✅ 已为「${shortLbl}」独立加密保存并设为当前使用平台。`;
+      setTimeout(() => { if ($("#a_save")) apiSettingsForm(backCb, curProv); }, 600);
     } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
   });
   $("#a_test").addEventListener("click", async () => {
@@ -1568,10 +1598,14 @@ async function apiSettingsForm(onBack = null) {
     } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
     if (b.isConnected) { b.disabled = false; b.textContent = "🔌 测试连接"; }
   });
-  if ($("#a_del")) $("#a_del").addEventListener("click", async () => {
-    if (!confirm("删除已保存的 API Key？")) return;
-    try { await api("DELETE", "/api/settings/api/key"); apiSettingsForm(backCb); }
-    catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
+  $("#a_del").addEventListener("click", async () => {
+    const curProv = $("#a_provider").value;
+    const lbl = (apiPresets[curProv] && apiPresets[curProv].label) || curProv;
+    if (!confirm(`删除「${lbl}」已保存的 API Key？（不影响其他平台已保存的 Key）`)) return;
+    try {
+      await api("DELETE", `/api/settings/api/key?provider=${encodeURIComponent(curProv)}`);
+      apiSettingsForm(backCb, curProv);
+    } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
   });
 }
 
