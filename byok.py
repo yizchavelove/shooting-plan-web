@@ -701,6 +701,107 @@ def build_expand_shots_prompt(plan, set_row, existing_shots, count=4, extra=""):
     return "\n".join(lines)
 
 
+def build_add_set_prompt(plan, req):
+    set_idx = len(plan.get("sets") or []) + 1
+    count = req.get("shot_count", 5)
+    schema = {
+        "name": f"第{set_idx}套 · 风格名（服装）",
+        "lighting_type": "|".join(LIGHTING_TYPES) + " 之一",
+        "lighting_desc": "打光：主光/轮廓光/背景光位置、色温、光比、灯具搭配",
+        "duration_min": max(30, count * 10),
+        "shots": [{
+            "title": "分镜名",
+            "shot_size": "|".join(SHOT_SIZES) + " 之一",
+            "aspect": "3:4|16:9|9:16|4:3|1:1 之一",
+            "focal": "如 35mm / 50mm / 85mm",
+            "camera": "机位高度与角度",
+            "camera_params": "如 f/2.0 · 1/250s · ISO 200 · 5200K",
+            "composition": "构图",
+            "pose": "模特姿势（手/腿/头/视线怎么摆）",
+            "guide": "现场可直接对模特说的引导词",
+            "duration_min": 10,
+            "pose_type": "|".join(POSE_TYPES) + " 之一",
+        }],
+        "props": [{"name": "仅本套新增的道具名", "category": "必备或加分"}],
+    }
+    existing_sets = [s.get("name", "") for s in (plan.get("sets") or []) if s.get("name")]
+    existing_shots = []
+    for s in (plan.get("sets") or []):
+        for sh in (s.get("shots") or []):
+            if sh.get("title"):
+                existing_shots.append(sh["title"])
+    existing_props = [p.get("name", "") for p in (plan.get("props") or []) if p.get("name")]
+    lines = [
+        f"请为已有 cosplay 拍摄方案新增**第 {set_idx} 套**独立造型/风格方案（含打光说明与 {count} 张完整分镜）。",
+        "",
+        "【已有方案上下文】",
+        f"- 方案标题：{plan.get('title') or '未命名'}（作品：{plan.get('work') or '未填'}）",
+        f"- 角色：{'、'.join(plan.get('characters') or []) or '未填'}",
+        f"- 已有服装：{plan.get('costumes') or '按角色原设'}",
+        f"- 场地与布景：{plan.get('location') or '未填'}；{(plan.get('set_desc') or '')[:300]}",
+        f"- 已有套系（请与之风格区分）：{'、'.join(existing_sets) if existing_sets else '暂无'}",
+        f"- 已有分镜（请勿重复）：{'、'.join(existing_shots[:24]) if existing_shots else '暂无'}",
+        f"- 已有道具：{'、'.join(existing_props[:24]) if existing_props else '暂无'}",
+        "",
+        "【新套系需求】",
+        f"- 风格 / 主题：{req.get('style') or '新风格'}",
+        f"- 服装 / 造型变化：{req.get('costume') or '沿用或微调当前服装配饰以契合新风格'}",
+        f"- 布光与氛围倾向：{req.get('lighting_hint') or '根据风格自动设计'}",
+        f"- 生成分镜张数：{count} 张",
+    ]
+    if req.get("extra"):
+        lines.append(f"- 其他要求：{req['extra']}")
+    lines += [
+        "",
+        "【策划要求】",
+        "1. 尽量复用已有场地/背景，主要通过换装/配饰、调整灯光色温与光位、变化机位景别来拉开风格反差。",
+        f"2. 生成 {count} 张与已有分镜不重复的高质量分镜，涵盖全景/半身/中景/特写等节奏；每张姿势具体可照拍，附现场引导词。",
+        "3. lighting_type 从给定枚举中选最贴合的一个：还原柔光=restore，明亮甜美=sweet，暗调彩光夜景=night，"
+        "伦勃朗暗调=rembrandt，蝴蝶光人像=butterfly，外景自然光=outdoor，其他=generic。",
+        "4. props 仅列本套**额外新增**的实用道具（不要重复已有道具，不需要可返回空数组 []）。",
+        "5. 安全红线：如果角色是未成年或学生设定，绝对不得生成任何性感、性化、擦边风格或姿势。",
+        "",
+        "【输出格式】只返回一个 JSON 对象，不要 markdown 代码块，不要任何解释文字：",
+        json.dumps(schema, ensure_ascii=False, indent=1),
+    ]
+    return "\n".join(lines)
+
+
+def clean_generated_set(data, plan, req):
+    if not isinstance(data, dict):
+        raise AIError("模型返回格式不对，请重试一次。", 502, "bad_json")
+    chars = plan.get("characters") or []
+    default_pose = "duo" if len(chars) > 1 else "single"
+    count = req.get("shot_count", 5)
+    shots = clean_generated_shots(data.get("shots"), default_pose=default_pose, limit=max(count, 8))
+    if not shots:
+        raise AIError("模型没有返回有效分镜，请重试一次或换个模型。", 502, "empty_shots")
+    lt = data.get("lighting_type")
+    set_idx = len(plan.get("sets") or []) + 1
+    fallback_name = f"第{set_idx}套 · {req.get('style') or '新风格'}"
+    props = []
+    raw_props = data.get("props") if isinstance(data.get("props"), list) else []
+    for pr in raw_props[:15]:
+        if isinstance(pr, dict):
+            name = _clean_str(pr.get("name"), 80)
+            cat = pr.get("category")
+        else:
+            name, cat = _clean_str(pr, 80), "必备"
+        if name:
+            props.append({
+                "name": name,
+                "category": cat if cat in ("必备", "加分", "妆造", "器材") else "必备",
+            })
+    return {
+        "name": _clean_str(data.get("name"), 80) or fallback_name,
+        "lighting_type": lt if lt in LIGHTING_TYPES else "generic",
+        "lighting_desc": _clean_str(data.get("lighting_desc")),
+        "duration_min": _clean_int(data.get("duration_min"), len(shots) * 10, 5, 480),
+        "shots": shots,
+        "props": props,
+    }
+
+
 # ---------- 生成结果清洗 ----------
 def _clean_str(v, limit=8000):
     return str(v or "").strip()[:limit]

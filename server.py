@@ -754,6 +754,7 @@ class Handler(BaseHTTPRequestHandler):
             return routes[path]()
         for pat, fn in [
             (r"/api/plans/(\d+)/sets", self.api_create_set),
+            (r"/api/plans/(\d+)/ai-sets", self.api_ai_add_set),
             (r"/api/plans/(\d+)/shots", self.api_create_shot),
             (r"/api/plans/(\d+)/props", self.api_create_prop),
             (r"/api/plans/(\d+)/duplicate", self.api_duplicate_plan),
@@ -1721,6 +1722,94 @@ class Handler(BaseHTTPRequestHandler):
         d = plan_detail(conn, plan_id, user["id"])
         conn.close()
         return self.send_json({"plan": d, "added": len(new_shots)}, 201)
+
+    def api_ai_add_set(self, plan_id):
+        data = self.read_json() or {}
+        style = clean_str(data.get("style"), 60)
+        if not style:
+            return self.send_json({"error": "请填写新套系的风格或主题"}, 400)
+        req = {
+            "style": style,
+            "costume": clean_str(data.get("costume"), 200),
+            "lighting_hint": clean_str(data.get("lighting_hint"), 200),
+            "shot_count": clean_int(data.get("shot_count"), 5, 2, 8),
+            "extra": clean_str(data.get("extra"), 400),
+            "add_props": bool(data.get("add_props", True)),
+        }
+        conn = db()
+        user = self.require_user(conn)
+        if not user:
+            return conn.close()
+        plan = plan_detail(conn, plan_id, user["id"])
+        if not plan:
+            conn.close()
+            return self.send_json({"error": "方案不存在"}, 404)
+        try:
+            provider, base_url, model, api_key = self._resolve_api_config(conn, user["id"], {})
+        except AIError as e:
+            conn.close()
+            return self.send_json({"error": e.message, "code": e.code}, e.status)
+        today = self._consume_ai_quota(conn, user["id"])
+        conn.close()
+        if not today:
+            return self.send_json(
+                {"error": f"今天的 AI 生成次数已达上限（{AI_DAILY_LIMIT} 次/天），明天再来。",
+                 "code": "daily_limit"}, 429)
+        try:
+            prompt = byok.build_add_set_prompt(plan, req)
+            text = byok.call_model(provider, base_url, model, api_key, prompt, timeout=120)
+            new_set = byok.clean_generated_set(byok.extract_json(text), plan, req)
+        except AIError as e:
+            self._refund_ai_quota(user["id"], today)
+            return self.send_json({"error": e.message, "code": e.code}, e.status)
+        conn = db()
+        set_sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM plan_sets WHERE plan_id=?",
+                                (plan_id,)).fetchone()["s"]
+        cur = conn.execute(
+            "INSERT INTO plan_sets(plan_id,user_id,name,lighting_type,lighting_desc,"
+            "lighting_json,duration_min,sort) VALUES(?,?,?,?,?,?,?,?)",
+            (plan_id, user["id"], new_set["name"], new_set["lighting_type"],
+             new_set["lighting_desc"], "", new_set["duration_min"], set_sort))
+        new_set_id = cur.lastrowid
+        shot_sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM shots WHERE plan_id=?",
+                                 (plan_id,)).fetchone()["s"]
+        for sh in new_set["shots"]:
+            conn.execute(
+                "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,pose,"
+                "guide,pose_type,shot_size,aspect,camera_params,duration_min,sort) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (plan_id, new_set_id, user["id"], sh["title"], sh["focal"], sh["camera"],
+                 sh["composition"], sh["pose"], sh["guide"], sh["pose_type"],
+                 sh["shot_size"], sh["aspect"], sh["camera_params"], sh["duration_min"], shot_sort))
+            shot_sort += 1
+        added_props = 0
+        if req["add_props"] and new_set["props"]:
+            exist_names = {
+                r["name"].strip().lower()
+                for r in conn.execute("SELECT name FROM props WHERE plan_id=?", (plan_id,)).fetchall()
+            }
+            prop_sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM props WHERE plan_id=?",
+                                     (plan_id,)).fetchone()["s"]
+            for pr in new_set["props"]:
+                key = pr["name"].strip().lower()
+                if key and key not in exist_names:
+                    exist_names.add(key)
+                    conn.execute(
+                        "INSERT INTO props(plan_id,user_id,name,category,done,sort) VALUES(?,?,?,?,0,?)",
+                        (plan_id, user["id"], pr["name"], pr["category"], prop_sort))
+                    prop_sort += 1
+                    added_props += 1
+        self._touch_plan(conn, plan_id)
+        conn.commit()
+        d = plan_detail(conn, plan_id, user["id"])
+        conn.close()
+        return self.send_json({
+            "plan": d,
+            "set_id": new_set_id,
+            "set_name": new_set["name"],
+            "added_shots": len(new_set["shots"]),
+            "added_props": added_props,
+        }, 201)
 
 def main():
     init_db()

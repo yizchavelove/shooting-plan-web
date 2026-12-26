@@ -444,7 +444,7 @@ function renderDetail() {
     const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
     const sDone = s.shots.filter(x => x.done).length;
     const sMin = s.shots.reduce((a, b) => a + (Number(b.duration_min) || 10), 0);
-    return `<div class="card">
+    return `<div class="card" data-set-card="${s.id}">
       <div class="row">
         <h3 style="margin:0;flex:1">${esc(s.name)} <span class="tag meta">${sDone}/${s.shots.length} 镜 · ~${sMin}m</span></h3>
         ${readonlyMode ? "" : `
@@ -482,6 +482,7 @@ function renderDetail() {
 
   ${readonlyMode ? "" : `<div class="row no-print" style="margin-bottom:16px">
     <button class="primary" id="addSet" type="button">＋ 新增一套（风格 / 服装）</button>
+    <button class="mint" id="aiAddSet" type="button">✨ AI 生成新一套</button>
   </div>`}
 
   <div class="card">
@@ -574,6 +575,8 @@ function renderDetail() {
   if (readonlyMode) return;
 
   if ($("#addSet")) $("#addSet").addEventListener("click", () => setForm(null));
+  if ($("#aiAddSet")) $("#aiAddSet").addEventListener("click", () => aiAddSetForm(p));
+  syncAiSetJobUI();
   const addPropFn = async () => {
     const name = $("#newProp").value.trim();
     if (!name) return;
@@ -1300,9 +1303,12 @@ function setForm(s) {
     <div class="err" id="fe"></div>
     <div class="row" style="margin-top:12px">
       <button class="primary" id="fsave" type="button">保存</button>
+      ${s ? "" : '<button class="mint" id="f_to_ai" type="button">✨ 改用 AI 生成</button>'}
+      <span class="sp"></span>
       <button data-close-modal type="button">取消</button>
     </div>
   `);
+  if ($("#f_to_ai")) $("#f_to_ai").addEventListener("click", () => aiAddSetForm(curPlan));
   $("#fsave").addEventListener("click", async () => {
     const body = {
       name: $("#t_name").value, lighting_type: $("#t_lt").value,
@@ -1410,6 +1416,8 @@ async function apiSettingsForm(onBack = null) {
     try {
       await api("PUT", "/api/settings/api", vals());
       if (aiJob.errorCode === "no_api_key") { aiJob.error = ""; aiJob.errorCode = ""; }
+      if (aiSetJob.errorCode === "no_api_key") { aiSetJob.error = ""; aiSetJob.errorCode = ""; }
+      if (aiExpandJob.errorCode === "no_api_key") { aiExpandJob.error = ""; aiExpandJob.errorCode = ""; }
       $("#a_msg").textContent = "✅ 已加密保存。";
       setTimeout(() => { if ($("#a_save")) apiSettingsForm(backCb); }, 600);
     } catch (e) { if ($("#ae2")) $("#ae2").textContent = e.message; }
@@ -1432,6 +1440,7 @@ async function apiSettingsForm(onBack = null) {
 
 /* ---------- AI 生成完整方案 & AI 单套续写分镜（草稿持久化 + 后台运行态保持） ---------- */
 let aiJob = { running: false, startedAt: 0, error: "", errorCode: "", tickId: null, lastPlan: null };
+let aiSetJob = { running: false, planId: null, startedAt: 0, error: "", errorCode: "", tickId: null };
 let aiExpandDrafts = {};
 let aiExpandJob = { running: false, setId: null, startedAt: 0, error: "", errorCode: "", tickId: null };
 
@@ -1719,6 +1728,194 @@ function aiExpandShotsForm(plan, setObj) {
   });
 }
 
+function loadAiSetDraft(planId) {
+  let all = {};
+  try { all = JSON.parse(localStorage.getItem("spw_ai_set_drafts") || "{}") || {}; } catch (_) {}
+  const d = all[String(planId)];
+  return (d && typeof d === "object")
+    ? {
+      style: d.style || "", costume: d.costume || "", lighting_hint: d.lighting_hint || "",
+      shot_count: String(d.shot_count || "5"), extra: d.extra || "",
+      add_props: d.add_props !== false,
+    }
+    : { style: "", costume: "", lighting_hint: "", shot_count: "5", extra: "", add_props: true };
+}
+
+function saveAiSetDraft(planId, draft) {
+  let all = {};
+  try { all = JSON.parse(localStorage.getItem("spw_ai_set_drafts") || "{}") || {}; } catch (_) {}
+  all[String(planId)] = draft;
+  localStorage.setItem("spw_ai_set_drafts", JSON.stringify(all));
+}
+
+function clearAiSetDraft(planId) {
+  let all = {};
+  try { all = JSON.parse(localStorage.getItem("spw_ai_set_drafts") || "{}") || {}; } catch (_) {}
+  delete all[String(planId)];
+  localStorage.setItem("spw_ai_set_drafts", JSON.stringify(all));
+}
+
+function syncAiSetJobUI() {
+  const sec = aiSetJob.running ? Math.floor((Date.now() - aiSetJob.startedAt) / 1000) : 0;
+  const pageBtn = $("#aiAddSet");
+  if (pageBtn) {
+    const isCur = aiSetJob.running && curPlan && aiSetJob.planId === curPlan.id;
+    pageBtn.textContent = isCur ? `⏳ AI 生成新套系中 ${sec}s…` : "✨ AI 生成新一套";
+  }
+  const goBtn = $("#as_go");
+  if (goBtn) {
+    const modalPlanId = Number(goBtn.dataset.planId || 0);
+    const isThis = aiSetJob.running && aiSetJob.planId === modalPlanId;
+    goBtn.disabled = aiSetJob.running;
+    goBtn.textContent = isThis
+      ? `⏳ AI 策划新套系中… 已耗时 ${sec}s（可关闭后台继续）`
+      : (aiSetJob.running ? "⏳ 另一套系正在生成中…" : "✨ AI 生成并加入方案");
+  }
+  const clrBtn = $("#as_clear");
+  if (clrBtn) clrBtn.disabled = aiSetJob.running;
+  const errEl = $("#ase");
+  if (errEl) {
+    const modalPlanId = Number(($("#as_go") && $("#as_go").dataset.planId) || 0);
+    if (aiSetJob.planId === modalPlanId && aiSetJob.error) {
+      errEl.innerHTML = esc(aiSetJob.error) + (aiSetJob.errorCode === "no_api_key"
+        ? ' <a href="#" id="as_toset">前往 API 设置</a>' : "");
+      if ($("#as_toset")) {
+        $("#as_toset").addEventListener("click", ev => {
+          ev.preventDefault();
+          if (curPlan) apiSettingsForm(() => aiAddSetForm(curPlan));
+        });
+      }
+    } else {
+      errEl.textContent = "";
+    }
+  }
+}
+
+function aiAddSetForm(plan) {
+  if (!plan) return;
+  const styleChips = ["还原", "甜妹", "帅气张力", "电影感", "日系清新", "暗黑战损", "赛博夜景", "日常氛围"];
+  const draft = loadAiSetDraft(plan.id);
+  showModal(`
+    <h2>✨ AI 生成新一套（风格 / 服装）</h2>
+    <p class="muted">基于当前方案「${esc(plan.title)}」（已有 ${plan.sets.length} 套）复用场地、自动设计差异化造型打光、灯位预设与完整分镜；草稿与生成进度自动保留。</p>
+    <label>快捷选择风格（点击填入，也可自定义）</label>
+    <div class="row" style="margin-bottom:8px;gap:6px">
+      ${styleChips.map(st => `<button type="button" class="sm chip" data-as-chip="${esc(st)}">${esc(st)}</button>`).join("")}
+    </div>
+    ${field("新套系风格 / 主题 *", "as_style", draft.style, 0, "如：暗黑战损 / 甜妹私服 / 赛博夜景 / 海边日落")}
+    ${field("服装 / 造型变化（可选）", "as_costume", draft.costume, 0, "如：脱掉外套换无袖常服、加贝雷帽与眼镜…")}
+    <div class="form-2col">
+      <div>${field("布光与氛围倾向（可选）", "as_light", draft.lighting_hint, 0, "如：青橙暗调逆光 / 日系高调白棚")}</div>
+      <div>
+        <label for="as_cnt">生成分镜张数</label>
+        <select id="as_cnt">
+          ${["4", "5", "6", "8"].map(v => `<option value="${v}" ${String(draft.shot_count) === v ? "selected" : ""}>${v} 张</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    ${field("补充要求（可选）", "as_extra", draft.extra, 1, "如：偏 85mm 情绪特写和互动镜头、加入雨伞道具…")}
+    <label style="display:inline-flex;gap:6px;align-items:center;margin-top:4px;cursor:pointer">
+      <input type="checkbox" id="as_props" ${draft.add_props ? "checked" : ""}>同步补充本套所需新道具到道具清单（自动去重）
+    </label>
+    <div class="err" id="ase"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="as_go" data-plan-id="${plan.id}" type="button">✨ AI 生成并加入方案</button>
+      <button id="as_set" type="button">⚙️ API 设置</button>
+      <button id="as_clear" type="button">🗑 清空草稿</button>
+      <span class="sp"></span>
+      <button data-close-modal type="button">关闭</button>
+    </div>
+  `, true);
+
+  const readAsForm = () => ({
+    style: $("#as_style").value,
+    costume: $("#as_costume").value,
+    lighting_hint: $("#as_light").value,
+    shot_count: $("#as_cnt").value,
+    extra: $("#as_extra").value,
+    add_props: $("#as_props").checked,
+  });
+  const persistAs = () => saveAiSetDraft(plan.id, readAsForm());
+
+  ["as_style", "as_costume", "as_light", "as_cnt", "as_extra", "as_props"].forEach(id => {
+    const el = $("#" + id);
+    if (el) {
+      el.addEventListener("input", persistAs);
+      el.addEventListener("change", persistAs);
+    }
+  });
+  $$("[data-as-chip]").forEach(b => b.addEventListener("click", () => {
+    $("#as_style").value = b.dataset.asChip;
+    persistAs();
+  }));
+  $("#as_set").addEventListener("click", () => {
+    persistAs();
+    apiSettingsForm(() => aiAddSetForm(plan));
+  });
+  $("#as_clear").addEventListener("click", () => {
+    if (aiSetJob.running) return;
+    aiSetJob.error = ""; aiSetJob.errorCode = "";
+    clearAiSetDraft(plan.id);
+    aiAddSetForm(plan);
+    toast("已清空新套系草稿");
+  });
+  $("#as_go").addEventListener("click", async () => {
+    if (aiSetJob.running) return;
+    const body = readAsForm();
+    saveAiSetDraft(plan.id, body);
+    if (!body.style.trim()) {
+      aiSetJob.planId = plan.id;
+      aiSetJob.error = "请填写或选择一个新套系风格";
+      aiSetJob.errorCode = "";
+      syncAiSetJobUI();
+      return;
+    }
+    aiSetJob.running = true;
+    aiSetJob.planId = plan.id;
+    aiSetJob.startedAt = Date.now();
+    aiSetJob.error = "";
+    aiSetJob.errorCode = "";
+    if (aiSetJob.tickId) clearInterval(aiSetJob.tickId);
+    aiSetJob.tickId = setInterval(syncAiSetJobUI, 1000);
+    syncAiSetJobUI();
+    try {
+      const d = await api("POST", `/api/plans/${plan.id}/ai-sets`, {
+        style: body.style,
+        costume: body.costume,
+        lighting_hint: body.lighting_hint,
+        shot_count: +body.shot_count,
+        extra: body.extra,
+        add_props: body.add_props,
+      });
+      clearInterval(aiSetJob.tickId);
+      aiSetJob.tickId = null;
+      aiSetJob.running = false;
+      clearAiSetDraft(plan.id);
+      syncAiSetJobUI();
+      if (!me) return;
+      if ($("#as_go")) closeModal(true);
+      const propMsg = d.added_props ? `、${d.added_props} 项新道具` : "";
+      toast(`✨ 已生成「${d.set_name}」（${d.added_shots} 张分镜${propMsg}）！`);
+      curPlan = d.plan;
+      renderDetail();
+      if (d.set_id) {
+        const card = $(`[data-set-card="${d.set_id}"]`);
+        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+    } catch (e) {
+      clearInterval(aiSetJob.tickId);
+      aiSetJob.tickId = null;
+      aiSetJob.running = false;
+      aiSetJob.error = e.message;
+      aiSetJob.errorCode = e.code || "";
+      syncAiSetJobUI();
+      if (!$("#as_go")) toast("AI 生成新套系失败：" + e.message, true);
+    }
+  });
+
+  syncAiSetJobUI();
+}
+
 /* ---------- 方案 PDF 导出（A4 矢量排版，纯方案内容，无配置文件） ---------- */
 function buildPdfPlanHtml(p, opts) {
   const setDiag = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
@@ -1784,7 +1981,7 @@ function buildPdfPlanHtml(p, opts) {
 
     ${(p.sets || []).map(s => {
       const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
-      return `<div class="card">
+      return `<div class="card" data-set-card="${s.id}">
         <div class="pdf-section-title" style="margin-top:0">${esc(s.name)}（${s.shots.length} 镜）</div>
         ${opts.lighting ? `<div class="pdf-block">
           <div class="diagram-box"><div class="diagram">${Diagrams.renderDiagramSVG(lDiag)}</div></div>
@@ -1929,7 +2126,8 @@ $("#logoutBtn").addEventListener("click", async () => {
   await api("POST", "/api/logout");
   me = null;
   aiJob.lastPlan = null; aiJob.error = ""; aiJob.errorCode = "";
-  aiExpandDrafts = {}; aiExpandJob.error = "";
+  aiSetJob.error = ""; aiSetJob.errorCode = "";
+  aiExpandDrafts = {}; aiExpandJob.error = ""; aiExpandJob.errorCode = "";
   toast("已退出登录");
   renderAuth();
 });
