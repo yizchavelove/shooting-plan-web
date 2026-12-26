@@ -1316,26 +1316,33 @@ async function apiSettingsForm() {
   let d;
   try { d = await api("GET", "/api/settings/api"); } catch (e) { toast(e.message, true); return; }
   apiPresets = d.presets;
+  const defaultProv = apiPresets.deepseek ? "deepseek" : Object.keys(apiPresets)[0];
   const cur = d.settings || {
-    provider: "deepseek", base_url: apiPresets.deepseek.base_url,
-    model: apiPresets.deepseek.model, has_key: false, key_masked: "",
+    provider: defaultProv, base_url: apiPresets[defaultProv].base_url,
+    model: apiPresets[defaultProv].model, has_key: false, key_masked: "",
   };
+  if (!apiPresets[cur.provider]) cur.provider = defaultProv;
   showModal(`
     <h2>⚙️ API 设置（自带 Key / BYOK）</h2>
     <p class="muted">AI 生成使用你自己的 API Key，费用记在你自己的服务商账户上。Key 经服务端主密钥加密存库，绝不回传明文。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次。</p>
-    <p class="muted" style="color:var(--accent)">💡 提示：本服务器位于中国大陆，推荐优先选用 <b>DeepSeek / 硅基流动 / 阿里云百炼 / Kimi / 智谱</b> 等国内直连服务商，响应更快且稳定。</p>
-    <label for="a_provider">服务商</label>
+    <label for="a_provider">服务商（共 ${Object.keys(apiPresets).length} 家官方最新端点，支持国内直连与海外平台）</label>
     <select id="a_provider">
       ${Object.entries(apiPresets).map(([v, pr]) => `<option value="${v}" ${cur.provider === v ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
     </select>
-    ${field("Base URL（须 https://）", "a_base", cur.base_url)}
-    ${field("模型名", "a_model", cur.model)}
+    <div id="a_tip" class="muted" style="margin:6px 0 4px;color:var(--accent);font-size:12.5px"></div>
+    ${field("Base URL（须 https://，粘贴完整端点会自动规范化）", "a_base", cur.base_url)}
+    <label for="a_model">模型名（可手动输入、点下方推荐模型，或拉取当前账号真实可用模型）</label>
+    <div class="row">
+      <input id="a_model" value="${esc(cur.model)}" style="flex:1">
+      <button id="a_fetchModels" type="button" title="调用当前平台官方 /models 接口实时查询可用模型">🔍 拉取可用模型</button>
+    </div>
+    <div id="a_modelChips" class="row" style="margin-top:7px;max-height:120px;overflow:auto"></div>
     <label for="a_key">API Key${cur.has_key ? `（已保存 ${esc(cur.key_masked)}，留空保持不变）` : ""}</label>
     <input id="a_key" type="password" autocomplete="off" placeholder="${cur.has_key ? "留空不更换，填新 Key 则替换" : "粘贴你的 API Key"}">
     <div class="err" id="ae2"></div>
     <div id="a_msg" style="color:var(--accent);font-size:13.5px;min-height:18px"></div>
     <div class="row" style="margin-top:12px">
-      <button class="primary" id="a_save" type="button">保存设置</button>
+      <button class="primary" id="a_save" type="button">💾 保存设置</button>
       <button id="a_test" type="button">🔌 测试连接</button>
       ${cur.has_key ? '<button class="danger" id="a_del" type="button">删除 Key</button>' : ""}
       <span class="sp"></span>
@@ -1347,9 +1354,46 @@ async function apiSettingsForm() {
     provider: $("#a_provider").value, base_url: $("#a_base").value.trim(),
     model: $("#a_model").value.trim(), api_key: $("#a_key").value.trim(),
   });
+  function renderModelChips(list, labelPrefix = "推荐：") {
+    const box = $("#a_modelChips");
+    if (!list || !list.length) { box.innerHTML = ""; return; }
+    box.innerHTML = `<span class="muted" style="font-size:12px">${esc(labelPrefix)}</span>` +
+      list.map(m => `<button type="button" class="sm chip" data-pick-model="${esc(m)}">${esc(m)}</button>`).join("");
+    box.querySelectorAll("[data-pick-model]").forEach(b => b.addEventListener("click", () => {
+      $("#a_model").value = b.dataset.pickModel;
+      toast("已选择模型：" + b.dataset.pickModel);
+    }));
+  }
+  function syncProviderInfo(provKey) {
+    const pr = apiPresets[provKey] || {};
+    const docLink = pr.doc_url ? ` · <a href="${esc(pr.doc_url)}" target="_blank" rel="noopener">官方文档 ↗</a>` : "";
+    $("#a_tip").innerHTML = (pr.tip ? "💡 " + esc(pr.tip) : "") + docLink;
+    renderModelChips(pr.models || [], "官方推荐：");
+  }
+  syncProviderInfo(cur.provider);
+
   $("#a_provider").addEventListener("change", e => {
     const pr = apiPresets[e.target.value];
-    if (pr) { $("#a_base").value = pr.base_url; $("#a_model").value = pr.model; }
+    if (pr) {
+      $("#a_base").value = pr.base_url;
+      $("#a_model").value = pr.model;
+      syncProviderInfo(e.target.value);
+    }
+  });
+  $("#a_fetchModels").addEventListener("click", async () => {
+    const b = $("#a_fetchModels");
+    b.disabled = true; b.textContent = "拉取中…";
+    $("#ae2").textContent = ""; $("#a_msg").textContent = "";
+    try {
+      const r = await api("POST", "/api/settings/api/models", vals());
+      if (r.models && r.models.length) {
+        renderModelChips(r.models, `实测可用 (${r.count})：`);
+        $("#a_msg").textContent = `✅ 已拉取 ${r.count} 个可用模型，点击上方标签即可填入。`;
+      } else {
+        $("#a_msg").textContent = "该平台未返回模型列表，请手动填写模型名。";
+      }
+    } catch (e) { $("#ae2").textContent = e.message; }
+    b.disabled = false; b.textContent = "🔍 拉取可用模型";
   });
   $("#a_save").addEventListener("click", async () => {
     $("#ae2").textContent = ""; $("#a_msg").textContent = "";

@@ -28,7 +28,7 @@
   - 一键生成只读分享链接（`/share/<token>`）发给 Coser、妆娘或摄助，免注册即可在手机端查看方案、使用现场模式或导出 PDF，随时可重置/关闭。
   - 一键导出 **A4 矢量 PDF 拍摄方案/通告单**（支持单方案或多方案合集、按板块自由勾选、深色模式下自动切换白底高清纸面排版，不导出配置文件）。
 - **✨ BYOK AI 拍摄方案策划与单套续写**
-  - 用户自带 API Key，支持 **DeepSeek、硅基流动 SiliconFlow、阿里云百炼 Qwen、Moonshot Kimi、智谱 GLM、Google Gemini、OpenRouter、OpenAI 兼容接口**。
+  - 用户自带 API Key，内置 **11 家官方最新端点与推荐模型**：**DeepSeek、硅基流动 SiliconFlow、阿里云百炼 DashScope、Moonshot Kimi、智谱 BigModel GLM、火山引擎方舟 Ark / 豆包、Google Gemini、OpenAI、Anthropic Claude（原生 `/v1/messages`）、OpenRouter 与自定义 OpenAI 兼容中转**，并支持一键**实时拉取账号可用模型列表**。
   - 支持一键生成完整多套造型方案，以及在任意已有套系中 **「✨ AI 续写分镜」** 自动补充不重复的新创意镜头。
 - **🌓 深色 / 浅色双主题 & 云端账户隔离**
   - 开箱即用直接注册（无需邀请码，内置 IP 注册频控防刷），所有方案与数据按账号完全隔离保存在云端 SQLite。

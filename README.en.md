@@ -29,7 +29,7 @@ A **lightweight, multi-user photoshoot planning, lighting diagram, storyboard & 
   - Generate revocable read-only share links (`/share/<token>`) for cosplayers, makeup artists, and assistants — zero login required, with mobile On-Site Mode and PDF export enabled.
   - Export clean **A4 Vector PDF Call Sheets / Shooting Plans** (single plan or multi-plan collection, customizable section toggles, automatic light paper theme even while browsing in dark mode).
 - **✨ BYOK AI Shoot Planner & Shot Expander**
-  - Bring Your Own API Key (BYOK) with built-in presets for **DeepSeek, SiliconFlow, Alibaba Cloud DashScope (Qwen), Moonshot Kimi, Zhipu GLM, Google Gemini, OpenRouter, and any OpenAI-compatible API**.
+  - Bring Your Own API Key (BYOK) with **11 up-to-date official presets**: **DeepSeek, SiliconFlow, Alibaba Cloud DashScope (Qwen), Moonshot Kimi, Zhipu GLM, Volcengine Ark (Doubao), Google Gemini, OpenAI, Anthropic Claude (native `/v1/messages`), OpenRouter, and custom OpenAI-compatible relays**, plus one-click **live `/models` discovery**.
   - Generate complete multi-style photoshoot plans or click **"AI Expand Shots"** inside any set to append non-duplicate creative shots.
 - **🌓 Dark / Light Theme & Isolated Multi-User Accounts**
   - Direct username + password registration out of the box (no invite codes needed, protected by configurable per-IP hourly rate limiting), with strict per-user data isolation in SQLite.

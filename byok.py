@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""用户自带 API（BYOK）：Key 加密存储、SSRF 校验（含防重定向绕过）、模型调用、方案 JSON 清洗。
+"""用户自带 API（BYOK）：Key 加密存储、SSRF 校验（含防重定向绕过）、多协议模型调用、实时模型列表拉取、方案 JSON 清洗。
 
 零第三方依赖，仅标准库。Key 明文只在内存中短暂存在，绝不写日志、绝不回传前端。
 """
@@ -25,46 +25,106 @@ LIGHTING_TYPES = ["restore", "sweet", "night", "rembrandt", "butterfly", "outdoo
 SHOT_SIZES = ["全景", "全身", "中景", "半身", "近景", "特写"]
 ASPECTS = ["3:4", "4:3", "16:9", "9:16", "1:1"]
 
+# 各平台官方最新端点与推荐模型（2026-12 对照各平台官方文档核验）
 PROVIDER_PRESETS = {
-    "gemini": {
-        "label": "Google Gemini",
-        "base_url": "https://generativelanguage.googleapis.com/v1beta",
-        "model": "gemini-2.5-flash",
-    },
     "deepseek": {
         "label": "DeepSeek（国内直连）",
         "base_url": "https://api.deepseek.com",
-        "model": "deepseek-chat",
+        "model": "deepseek-flash",
+        "models": ["deepseek-flash", "deepseek-v4-pro"],
+        "doc_url": "https://api-docs.deepseek.com/",
+        "tip": "官方已于 2026-07 下线旧名 deepseek-chat/deepseek-reasoner，现统一使用 deepseek-flash / deepseek-v4-pro。",
     },
     "siliconflow": {
         "label": "硅基流动 SiliconFlow（国内直连）",
         "base_url": "https://api.siliconflow.cn/v1",
-        "model": "Qwen/Qwen2.5-72B-Instruct",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+        "models": [
+            "deepseek-ai/DeepSeek-V4.1-Flash",
+            "deepseek-ai/DeepSeek-V3.2",
+            "Qwen/Qwen3-32B",
+            "Qwen/Qwen3-8B",
+        ],
+        "doc_url": "https://docs.siliconflow.cn/",
+        "tip": "支持开源模型聚合，可点「拉取可用模型」查看当前账号全部可用模型 ID。",
     },
     "dashscope": {
-        "label": "阿里云百炼 Qwen（国内直连）",
+        "label": "阿里云百炼 DashScope / 通义千问（国内直连）",
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "model": "qwen-plus",
+        "models": ["qwen-plus", "qwen-flash", "qwen3.7-plus", "qwen3.8-flash"],
+        "doc_url": "https://help.aliyun.com/zh/model-studio/",
+        "tip": "支持共享域名或业务空间专属域名 https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1。",
     },
     "moonshot": {
         "label": "Moonshot Kimi（国内直连）",
         "base_url": "https://api.moonshot.cn/v1",
-        "model": "moonshot-v1-32k",
+        "model": "kimi-k3.1-pro",
+        "models": ["kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3"],
+        "doc_url": "https://platform.moonshot.cn/docs/",
+        "tip": "旧版 moonshot-v1 / kimi-k2 系列已下线；国际账号可将 Base URL 改为 https://api.moonshot.ai/v1。",
     },
     "zhipu": {
-        "label": "智谱 GLM（国内直连）",
+        "label": "智谱 BigModel GLM（国内直连）",
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
-        "model": "glm-4-flash",
+        "model": "glm-4.7-flash",
+        "models": ["glm-4.7-flash", "glm-5.3-Flash", "glm-5.4", "glm-5-Turbo", "glm-4.7"],
+        "doc_url": "https://docs.bigmodel.cn/",
+        "tip": "glm-4.7-flash 为轻量高速首选，glm-5.3-Flash / glm-5.4 为新一代旗舰系列。",
     },
-    "openrouter": {
-        "label": "OpenRouter",
-        "base_url": "https://openrouter.ai/api/v1",
-        "model": "google/gemini-2.5-flash",
+    "volcengine": {
+        "label": "火山引擎方舟 Ark / 豆包（国内直连）",
+        "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+        "model": "doubao-seed-2-2-turbo-261215",
+        "models": ["doubao-seed-2-2-turbo-261215", "doubao-pro-32k"],
+        "doc_url": "https://www.volcengine.com/docs/82379",
+        "tip": "Model 可填方舟原生 Model ID，也可直接填你在控制台创建的 ep-... 推理接入点 ID。",
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta",
+        "model": "gemini-3.8-flash",
+        "models": ["gemini-3.8-flash", "gemini-helium", "gemini-3.6-flash", "gemini-3.5-flash-lite"],
+        "doc_url": "https://ai.google.dev/gemini-api/docs/models",
+        "tip": "旧版 gemini-2.5-flash 已弃用，推荐稳定版 gemini-3.8-flash 或 gemini-helium。",
     },
     "openai": {
-        "label": "OpenAI / 自定义兼容接口",
+        "label": "OpenAI",
         "base_url": "https://api.openai.com/v1",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
+        "models": ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.3-astra", "gpt-5-mini", "gpt-4.1-mini"],
+        "doc_url": "https://platform.openai.com/docs/models",
+        "tip": "已自动兼容新一代推理模型的 max_completion_tokens 与参数规范。",
+    },
+    "anthropic": {
+        "label": "Anthropic Claude",
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-5-6",
+        "models": ["claude-sonnet-5-6", "claude-haiku-5-5", "claude-opus-5-6"],
+        "doc_url": "https://docs.anthropic.com/en/api/messages",
+        "tip": "使用 Anthropic 原生 /v1/messages 协议（x-api-key + anthropic-version）。",
+    },
+    "openrouter": {
+        "label": "OpenRouter（海外多模型聚合）",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "google/gemini-3.8-flash",
+        "models": [
+            "google/gemini-3.8-flash",
+            "deepseek/deepseek-v4.1-flash",
+            "anthropic/claude-sonnet-5.6",
+            "openai/gpt-6-luna",
+            "qwen/qwen4-max",
+        ],
+        "doc_url": "https://openrouter.ai/models",
+        "tip": "聚合全球 400+ 模型，推荐点击「拉取可用模型」按需搜索选择。",
+    },
+    "custom": {
+        "label": "自定义 OpenAI 兼容接口 / 中转站",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-6-luna",
+        "models": [],
+        "doc_url": "",
+        "tip": "支持 OneAPI / New-API 等任意兼容 /chat/completions 的 https 接口。",
     },
 }
 
@@ -164,26 +224,53 @@ def decrypt_key(stored, db_path):
     return plain.decode()
 
 
-# ---------- Base URL 校验（防 SSRF） ----------
+# ---------- Base URL 校验（防 SSRF + 智能清理常见误填后缀） ----------
 OFFICIAL_HOSTS = {
     "generativelanguage.googleapis.com",
     "api.deepseek.com",
     "api.openai.com",
+    "api.anthropic.com",
     "api.siliconflow.cn",
     "dashscope.aliyuncs.com",
+    "dashscope-intl.aliyuncs.com",
     "api.moonshot.cn",
+    "api.moonshot.ai",
+    "api.kimi.com",
     "open.bigmodel.cn",
+    "ark.cn-beijing.volces.com",
+    "ark.ap-southeast.bytepluses.com",
     "openrouter.ai",
 }
+OFFICIAL_SUFFIXES = (".maas.aliyuncs.com",)
 
 
 def allow_private():
     return os.environ.get("ALLOW_PRIVATE_API", "") == "1"
 
 
-def validate_base_url(url):
-    """返回规范化后的 base_url；不合法抛 AIError(400)。"""
+def _is_official_host(host: str) -> bool:
+    h = (host or "").lower()
+    if h in OFFICIAL_HOSTS:
+        return True
+    return any(h.endswith(suf) and len(h) > len(suf) for suf in OFFICIAL_SUFFIXES)
+
+
+def normalize_base_url(url: str, provider: str = "") -> str:
+    """清理用户误把完整端点（如 /chat/completions 或 /messages）粘进 Base URL 的情况。"""
     url = (url or "").strip().rstrip("/")
+    for suffix in ("/chat/completions", "/messages"):
+        if url.lower().endswith(suffix):
+            url = url[:-len(suffix)].rstrip("/")
+    if provider == "anthropic" and url.lower() == "https://api.anthropic.com":
+        url = "https://api.anthropic.com/v1"
+    if provider == "openai" and url.lower() == "https://api.openai.com":
+        url = "https://api.openai.com/v1"
+    return url
+
+
+def validate_base_url(url, provider=""):
+    """返回规范化后的 base_url；不合法抛 AIError(400)。"""
+    url = normalize_base_url(url, provider)
     if not url:
         raise AIError("Base URL 不能为空", 400, "bad_base_url")
     parsed = urllib.parse.urlparse(url)
@@ -200,7 +287,7 @@ def validate_base_url(url):
     if parsed.scheme != "https":
         raise AIError("Base URL 必须使用 https://", 400, "bad_base_url")
     host = parsed.hostname
-    if host.lower() in OFFICIAL_HOSTS:
+    if _is_official_host(host):
         return url
     port = parsed.port or 443
     try:
@@ -223,29 +310,58 @@ def validate_base_url(url):
     return url
 
 
-# ---------- 模型调用 ----------
+# ---------- 模型请求构造（Gemini / Anthropic / OpenAI 兼容） ----------
+def _is_openai_reasoning_model(model: str) -> bool:
+    m = (model or "").lower().strip()
+    if "/" in m:
+        m = m.split("/", 1)[1]
+    return bool(re.match(r"^(o1|o3|o4|gpt-5|gpt-6)", m))
+
+
 def build_gemini_request(base_url, model, api_key, prompt, max_tokens=8192):
+    clean_model = (model or "").strip()
+    if clean_model.startswith("models/"):
+        clean_model = clean_model[len("models/"):]
     url = (f"{base_url.rstrip('/')}/models/"
-           f"{urllib.parse.quote(model, safe='')}:generateContent")
+           f"{urllib.parse.quote(clean_model, safe='')}:generateContent")
     headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "temperature": 0.7,
             "maxOutputTokens": max_tokens,
         },
     }
     return url, headers, payload
 
 
+def build_anthropic_request(base_url, model, api_key, prompt, max_tokens=8192):
+    url = f"{base_url.rstrip('/')}/messages"
+    headers = {
+        "Content-Type": "application/json",
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+    }
+    payload = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "system": "你是专业的 cosplay 角色拍摄方案策划与摄影指导，只输出符合要求的合法 JSON，不要输出任何解释文字或代码块。",
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    return url, headers, payload
+
+
 def build_openai_request(base_url, model, api_key, prompt, json_mode=True,
-                         max_tokens=8192):
+                         max_tokens=8192, use_completion_tokens=False,
+                         include_temperature=True, provider="openai"):
     url = f"{base_url.rstrip('/')}/chat/completions"
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
     }
+    if provider == "openrouter" or "openrouter.ai" in base_url.lower():
+        headers["HTTP-Referer"] = "https://github.com/yizchavelove/shooting-plan-web"
+        headers["X-Title"] = "Shooting Plan Web"
     payload = {
         "model": model,
         "messages": [
@@ -253,9 +369,13 @@ def build_openai_request(base_url, model, api_key, prompt, json_mode=True,
                                           "只输出符合要求的 JSON，不要输出任何解释文字。"},
             {"role": "user", "content": prompt},
         ],
-        "temperature": 0.7,
-        "max_tokens": max_tokens,
     }
+    if use_completion_tokens:
+        payload["max_completion_tokens"] = max_tokens
+    else:
+        payload["max_tokens"] = max_tokens
+    if include_temperature:
+        payload["temperature"] = 0.7
     if json_mode:
         payload["response_format"] = {"type": "json_object"}
     return url, headers, payload
@@ -265,12 +385,12 @@ def _sanitize(text, api_key):
     text = str(text or "")
     if api_key:
         text = text.replace(api_key, "***")
-    return text[:300]
+    return text[:320]
 
 
-def _post_json(url, headers, payload, api_key, timeout=120):
-    req = urllib.request.Request(
-        url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+def _http_json(url, headers, payload=None, api_key="", timeout=120, method="POST"):
+    data_bytes = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data_bytes, headers=headers, method=method)
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             body = resp.read(4_000_000)
@@ -280,20 +400,31 @@ def _post_json(url, headers, payload, api_key, timeout=120):
         raw = e.read(65536).decode("utf-8", "replace") if e.fp else ""
         detail = ""
         try:
-            err = json.loads(raw).get("error") or {}
-            if isinstance(err, dict):
-                detail = err.get("message") or err.get("code") or ""
+            parsed = json.loads(raw)
+            err_obj = parsed.get("error")
+            if isinstance(err_obj, dict):
+                detail = err_obj.get("message") or err_obj.get("status") or err_obj.get("code") or ""
+            elif err_obj:
+                detail = str(err_obj)
+            elif parsed.get("message"):
+                detail = str(parsed.get("message"))
             else:
-                detail = str(err)
+                detail = raw
         except Exception:
             detail = raw
         detail = _sanitize(detail, api_key)
-        if e.code in (401, 403):
+        dlow = detail.lower()
+        # Gemini Key 错误常返回 HTTP 400 (API_KEY_INVALID)
+        if e.code in (401, 403) or (
+            e.code == 400 and any(k in dlow for k in ("api_key_invalid", "api key not valid", "invalid api key", "incorrect api key", "authentication"))
+        ):
             raise AIError("API Key 无效或没有该模型的权限，请检查 Key 和模型名。"
                           + (f"（服务商返回：{detail}）" if detail else ""),
                           400, "bad_api_key")
-        if e.code == 404:
-            raise AIError("接口或模型不存在，请检查 Base URL 和模型名是否填对。"
+        if e.code == 404 or (
+            e.code == 400 and any(k in dlow for k in ("model_not_found", "does not exist", "is not found for api version"))
+        ):
+            raise AIError("接口或模型不存在（可能模型已下线或拼写错误），请点击「拉取可用模型」或核对模型名。"
                           + (f"（服务商返回：{detail}）" if detail else ""),
                           400, "model_not_found")
         if e.code == 429:
@@ -308,9 +439,9 @@ def _post_json(url, headers, payload, api_key, timeout=120):
     except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
         reason = getattr(e, "reason", e)
         if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
-            raise AIError("调用模型超时（120 秒），请稍后再试，或换更快的模型。",
+            raise AIError("调用模型超时，请稍后再试，或换响应更快的模型。",
                           504, "provider_timeout")
-        raise AIError("连不上模型服务，请检查 Base URL 是否正确、服务器网络是否可达（国内服务器直连海外 API 建议改用 DeepSeek/硅基流动/百炼或配置中转）。",
+        raise AIError(f"连不上模型服务（{_sanitize(reason, api_key)}），请检查 Base URL 是否正确、服务器网络是否可达。",
                       502, "provider_unreachable")
     try:
         return json.loads(body.decode("utf-8", "replace"))
@@ -326,46 +457,132 @@ def _extract_text(provider, data):
             raise AIError("模型没有返回内容" + (f"（被拦截：{block}）" if block else "")
                           + "，请调整输入后重试。", 502, "empty_response")
         parts = ((cands[0].get("content") or {}).get("parts")) or []
-        text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+        # 过滤掉 Gemini thinking 思考片段，仅取最终文本
+        non_thought = [p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought")]
+        text = "".join(non_thought) or "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+    elif provider == "anthropic":
+        content = data.get("content") or []
+        if isinstance(content, list):
+            text = "".join(
+                b.get("text", "") for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            )
+        else:
+            text = str(content or "")
     else:
         choices = data.get("choices") or []
         if not choices:
             raise AIError("模型没有返回内容，请稍后再试。", 502, "empty_response")
-        content = (choices[0].get("message") or {}).get("content")
+        msg = choices[0].get("message") or {}
+        content = msg.get("content")
         if isinstance(content, list):
-            text = "".join(p.get("text", "") for p in content if isinstance(p, dict))
+            text = "".join(
+                p.get("text", "") for p in content
+                if isinstance(p, dict) and p.get("type", "text") in ("text", "output_text")
+            )
         else:
             text = content or ""
     if not str(text).strip():
-        raise AIError("模型返回了空内容，请稍后再试。", 502, "empty_response")
+        raise AIError("模型返回了空内容（推理模型若输出上限过小可能只输出了思考过程），请重试或更换模型。",
+                      502, "empty_response")
     return text
 
 
 def call_model(provider, base_url, model, api_key, prompt, max_tokens=8192,
                timeout=120):
-    """调用用户自己的模型，返回文本。调用前先做 SSRF 校验。"""
-    base_url = validate_base_url(base_url)
+    """调用用户自己的模型，返回文本。调用前先做 SSRF 校验，并自动适配各平台参数差异。"""
+    base_url = validate_base_url(base_url, provider)
     if provider == "gemini":
         url, headers, payload = build_gemini_request(
             base_url, model, api_key, prompt, max_tokens)
-        data = _post_json(url, headers, payload, api_key, timeout)
+        data = _http_json(url, headers, payload, api_key, timeout)
         return _extract_text(provider, data)
-    # DeepSeek / OpenAI 兼容
-    url, headers, payload = build_openai_request(
-        base_url, model, api_key, prompt, json_mode=True, max_tokens=max_tokens)
-    try:
-        data = _post_json(url, headers, payload, api_key, timeout)
-    except AIError as e:
-        detail = (getattr(e, "detail", "") or "").lower()
-        if getattr(e, "http_status", None) in (400, 422) and (
-                "response_format" in detail or "json" in detail):
-            url, headers, payload = build_openai_request(
-                base_url, model, api_key, prompt, json_mode=False,
-                max_tokens=max_tokens)
-            data = _post_json(url, headers, payload, api_key, timeout)
-        else:
-            raise
-    return _extract_text(provider, data)
+
+    if provider == "anthropic":
+        url, headers, payload = build_anthropic_request(
+            base_url, model, api_key, prompt, max_tokens)
+        data = _http_json(url, headers, payload, api_key, timeout)
+        return _extract_text(provider, data)
+
+    # OpenAI 及所有 OpenAI 兼容平台（DeepSeek/硅基流动/百炼/Kimi/智谱/火山方舟/OpenRouter/中转）
+    is_reasoning = _is_openai_reasoning_model(model)
+    use_comp_tok = is_reasoning and provider == "openai"
+    inc_temp = not is_reasoning
+    json_mode = True
+
+    for _ in range(3):
+        url, headers, payload = build_openai_request(
+            base_url, model, api_key, prompt,
+            json_mode=json_mode, max_tokens=max_tokens,
+            use_completion_tokens=use_comp_tok,
+            include_temperature=inc_temp,
+            provider=provider,
+        )
+        try:
+            data = _http_json(url, headers, payload, api_key, timeout)
+            return _extract_text(provider, data)
+        except AIError as e:
+            if getattr(e, "http_status", None) not in (400, 422):
+                raise
+            detail = (getattr(e, "detail", "") or "").lower()
+            retried = False
+            if ("max_completion_tokens" in detail or "max_tokens" in detail) and not use_comp_tok:
+                use_comp_tok = True
+                retried = True
+            elif "max_completion_tokens" in detail and use_comp_tok:
+                use_comp_tok = False
+                retried = True
+            if "temperature" in detail and inc_temp:
+                inc_temp = False
+                retried = True
+            if ("response_format" in detail or "json_object" in detail or "json mode" in detail) and json_mode:
+                json_mode = False
+                retried = True
+            if not retried:
+                raise
+    raise AIError("模型参数适配失败，请检查模型名是否支持对话接口。", 502, "provider_error")
+
+
+def list_models(provider, base_url, api_key, timeout=20):
+    """调用各平台官方 GET /models 接口拉取当前 Key 可用的模型 ID 列表。"""
+    base_url = validate_base_url(base_url, provider)
+    if provider == "gemini":
+        url = f"{base_url.rstrip('/')}/models?pageSize=100"
+        headers = {"x-goog-api-key": api_key}
+        data = _http_json(url, headers, None, api_key, timeout=timeout, method="GET")
+        out = []
+        for m in data.get("models") or []:
+            methods = m.get("supportedGenerationMethods") or []
+            if methods and "generateContent" not in methods:
+                continue
+            name = str(m.get("name") or "")
+            if name.startswith("models/"):
+                name = name[len("models/"):]
+            if name and not any(x in name.lower() for x in ("embedding", "imagen", "veo", "aqa", "tts")):
+                out.append(name)
+        return out[:80]
+
+    if provider == "anthropic":
+        url = f"{base_url.rstrip('/')}/models?limit=100"
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01"}
+        data = _http_json(url, headers, None, api_key, timeout=timeout, method="GET")
+        return [str(m.get("id")) for m in (data.get("data") or []) if m.get("id")][:80]
+
+    # OpenAI 及兼容接口
+    url = f"{base_url.rstrip('/')}/models"
+    if provider == "siliconflow":
+        url += "?sub_type=chat"
+    headers = {"Authorization": f"Bearer {api_key}"}
+    data = _http_json(url, headers, None, api_key, timeout=timeout, method="GET")
+    items = data.get("data") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+    out = []
+    skip_words = ("embedding", "rerank", "whisper", "tts", "dall-e", "flux", "stable-diffusion", "moderation", "bge-", "audio")
+    for m in items or []:
+        mid = str(m.get("id") or "") if isinstance(m, dict) else str(m)
+        low = mid.lower()
+        if mid and not any(w in low for w in skip_words):
+            out.append(mid)
+    return out[:120]
 
 
 # ---------- 提示词 ----------

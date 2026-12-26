@@ -747,6 +747,7 @@ class Handler(BaseHTTPRequestHandler):
             "/api/plans/seed": self.api_seed_plan,
             "/api/uploads": self.api_upload_image,
             "/api/settings/api/test": self.api_test_api_settings,
+            "/api/settings/api/models": self.api_list_api_models,
             "/api/ai/generate": self.api_ai_generate,
         }
         if path in routes:
@@ -1461,7 +1462,7 @@ class Handler(BaseHTTPRequestHandler):
             raise AIError("请选择有效的服务商", 400, "bad_provider")
         preset = byok.PROVIDER_PRESETS[provider]
         base_url = clean_str(data.get("base_url"), 300) or preset["base_url"]
-        base_url = byok.validate_base_url(base_url)
+        base_url = byok.validate_base_url(base_url, provider)
         model = clean_str(data.get("model"), 100) or preset["model"]
         return provider, base_url, model
 
@@ -1531,7 +1532,7 @@ class Handler(BaseHTTPRequestHandler):
             provider, base_url, model = self._validate_settings_input(data)
         elif row:
             provider, base_url, model = row["provider"], row["base_url"], row["model"]
-            base_url = byok.validate_base_url(base_url)
+            base_url = byok.validate_base_url(base_url, provider)
         else:
             raise AIError("还没设置 API，请先到「API 设置」填入你自己的 Key。",
                           400, "no_api_key")
@@ -1582,11 +1583,31 @@ class Handler(BaseHTTPRequestHandler):
         conn.close()
         try:
             byok.call_model(provider, base_url, model, api_key,
-                            '只回复 JSON：{"ok": true}', max_tokens=64, timeout=60)
+                            '只回复 JSON：{"ok": true}', max_tokens=1024, timeout=60)
         except AIError as e:
             return self.send_json({"error": "连接测试失败：" + e.message,
                                    "code": e.code}, e.status)
         return self.send_json({"ok": True, "message": f"连接成功，模型 {model} 可用。"})
+
+    def api_list_api_models(self):
+        data = self.read_json() or {}
+        conn = db()
+        user = self.require_user(conn)
+        if not user:
+            return conn.close()
+        try:
+            provider, base_url, _, api_key = self._resolve_api_config(
+                conn, user["id"], data)
+        except AIError as e:
+            conn.close()
+            return self.send_json({"error": e.message, "code": e.code}, e.status)
+        conn.close()
+        try:
+            models = byok.list_models(provider, base_url, api_key, timeout=20)
+        except AIError as e:
+            return self.send_json({"error": "拉取模型列表失败：" + e.message,
+                                   "code": e.code}, e.status)
+        return self.send_json({"models": models, "count": len(models)})
 
     def api_ai_generate(self):
         data = self.read_json()

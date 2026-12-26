@@ -29,7 +29,7 @@
   - ログイン不要の閲覧専用共有リンク（`/share/<token>`）を発行し、レイヤー・メイク・アシスタントへ即座に共有可能（スマホ現地モード・PDF 出力も利用可、いつでも再発行・停止可能）。
   - きれいな **A4 ベクター PDF 撮影指示書（香盤表）** をワンクリック出力（単一プラン/複数プラン一括選択、項目ごとの表示切替、ダークモード中でも印刷時は白背景でくっきり出力）。
 - **✨ BYOK AI 撮影プラン企画 & カット自動追加**
-  - ユーザー自身の API キー（BYOK）を暗号化保存して利用可能。**DeepSeek、SiliconFlow、Alibaba DashScope (Qwen)、Moonshot Kimi、Zhipu GLM、Google Gemini、OpenRouter、その他 OpenAI 互換 API** に対応。
+  - ユーザー自身の API キー（BYOK）を暗号化保存して利用可能。**DeepSeek、SiliconFlow、Alibaba DashScope (Qwen)、Moonshot Kimi、Zhipu GLM、Volcengine Ark (Doubao)、Google Gemini、OpenAI、Anthropic Claude（ネイティブ `/v1/messages`）、OpenRouter、カスタム OpenAI 互換 API** の最新エンドポイントと、ワンクリックの**利用可能モデル一覧リアルタイム取得**に対応。
   - 複数衣装・テイストの撮影プラン一括生成に加え、既存セット内で重複しないカットを追記する **「AI カット追加生成」** を搭載。
 - **🌓 ダーク / ライトテーマ & アカウント完全分離**
   - 招待コード不要ですぐにアカウント登録可能（IP ごとの登録レート制限付き）。全プランはアカウント単位で完全に分離してクラウド（SQLite）に保存されます。
