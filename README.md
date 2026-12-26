@@ -1,6 +1,12 @@
+<div align="center">
+
 # 🎬 拍摄方案库（Shooting Plan Web）
 
+**简体中文** | [English](./README.en.md) | [日本語](./README.ja.md)
+
 面向 Cosplay 与人像摄影师的**轻量级多用户拍摄方案策划与现场执行工作台**。
+
+</div>
 
 **零第三方依赖**（纯 Python 3 标准库 + SQLite + 原生 HTML/CSS/SVG/JS），单进程内存占用约 **20 MB**，适合个人云服务器、Docker 或树莓派长期部署。
 
