@@ -181,6 +181,7 @@ def init_db():
         ("camera_params", "TEXT DEFAULT ''"),
         ("duration_min", "INTEGER DEFAULT 10"),
         ("ref_image", "TEXT DEFAULT ''"),
+        ("scene_props", "TEXT DEFAULT '[]'"),
     ]:
         _ensure_column(conn, "shots", col, col_def)
 
@@ -368,8 +369,8 @@ def insert_full_plan(conn, user_id, p):
             asp = sh.get("aspect") if sh.get("aspect") in ASPECTS else "3:4"
             conn.execute(
                 "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,"
-                "pose,guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,done,sort) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "pose,guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,scene_props,done,sort) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     plan_id, set_id, user_id,
                     clean_str(sh.get("title"), 80) or f"分镜 {i + 1}",
@@ -382,6 +383,7 @@ def insert_full_plan(conn, user_id, p):
                     clean_str(sh.get("camera_params"), 120),
                     clean_int(sh.get("duration_min"), 10, 1, 180),
                     clean_ref_image(sh.get("ref_image")),
+                    json.dumps(byok.clean_scene_props(sh.get("scene_props")), ensure_ascii=False),
                     1 if sh.get("done") else 0,
                     i,
                 ),
@@ -394,8 +396,8 @@ def insert_full_plan(conn, user_id, p):
         asp = sh.get("aspect") if sh.get("aspect") in ASPECTS else "3:4"
         conn.execute(
             "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,"
-            "pose,guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,done,sort) "
-            "VALUES(?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "pose,guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,scene_props,done,sort) "
+            "VALUES(?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 plan_id, user_id,
                 clean_str(sh.get("title"), 80) or f"未分组分镜 {i + 1}",
@@ -408,6 +410,7 @@ def insert_full_plan(conn, user_id, p):
                 clean_str(sh.get("camera_params"), 120),
                 clean_int(sh.get("duration_min"), 10, 1, 180),
                 clean_ref_image(sh.get("ref_image")),
+                json.dumps(byok.clean_scene_props(sh.get("scene_props")), ensure_ascii=False),
                 1 if sh.get("done") else 0,
                 i,
             ),
@@ -448,6 +451,12 @@ def _hydrate_plan_row(row):
     return d
 
 
+def _hydrate_shot_row(row):
+    d = dict(row)
+    d["scene_props"] = byok.clean_scene_props(d.get("scene_props"))
+    return d
+
+
 def plan_detail(conn, plan_id, user_id=None, share_token=None):
     if share_token:
         row = conn.execute("SELECT * FROM plans WHERE share_token=? AND share_token!=''",
@@ -468,7 +477,7 @@ def plan_detail(conn, plan_id, user_id=None, share_token=None):
             "SELECT * FROM plan_sets WHERE plan_id=? AND user_id=? ORDER BY sort,id",
             (pid, uid)):
         sd = dict(s)
-        sd["shots"] = [dict(r) for r in conn.execute(
+        sd["shots"] = [_hydrate_shot_row(r) for r in conn.execute(
             "SELECT * FROM shots WHERE set_id=? AND user_id=? ORDER BY sort,id",
             (s["id"], uid))]
         shot_total += len(sd["shots"])
@@ -476,7 +485,7 @@ def plan_detail(conn, plan_id, user_id=None, share_token=None):
         total_min += sum(int(x.get("duration_min") or 10) for x in sd["shots"])
         sets.append(sd)
     d["sets"] = sets
-    d["loose_shots"] = [dict(r) for r in conn.execute(
+    d["loose_shots"] = [_hydrate_shot_row(r) for r in conn.execute(
         "SELECT * FROM shots WHERE plan_id=? AND user_id=? AND set_id IS NULL ORDER BY sort,id",
         (pid, uid))]
     shot_total += len(d["loose_shots"])
@@ -1312,16 +1321,17 @@ class Handler(BaseHTTPRequestHandler):
         aspect = data.get("aspect") if data.get("aspect") in ASPECTS else "3:4"
         sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM shots WHERE plan_id=?",
                             (plan_id,)).fetchone()["s"]
+        sp_json = json.dumps(byok.clean_scene_props(data.get("scene_props")), ensure_ascii=False)
         cur = conn.execute(
             "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,pose,"
-            "guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,sort) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "guide,pose_type,shot_size,aspect,camera_params,duration_min,ref_image,scene_props,sort) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (plan_id, set_id, user["id"], title, clean_str(data.get("focal"), 40),
              clean_str(data.get("camera"), 200), clean_str(data.get("composition"), 500),
              clean_str(data.get("pose"), 500), clean_str(data.get("guide"), 500),
              pose_type, shot_size, aspect, clean_str(data.get("camera_params"), 120),
              clean_int(data.get("duration_min"), 10, 1, 180),
-             clean_ref_image(data.get("ref_image")), sort))
+             clean_ref_image(data.get("ref_image")), sp_json, sort))
         self._touch_plan(conn, plan_id)
         conn.commit()
         sid = cur.lastrowid
@@ -1363,9 +1373,11 @@ class Handler(BaseHTTPRequestHandler):
                     set_id = ok["id"]
         done = 1 if data.get("done", row["done"]) else 0
         ref_img = clean_ref_image(data["ref_image"]) if "ref_image" in data else row["ref_image"]
+        sp_json = (json.dumps(byok.clean_scene_props(data["scene_props"]), ensure_ascii=False)
+                   if "scene_props" in data else (row["scene_props"] or "[]"))
         conn.execute(
             "UPDATE shots SET set_id=?,title=?,focal=?,camera=?,composition=?,pose=?,guide=?,"
-            "pose_type=?,shot_size=?,aspect=?,camera_params=?,duration_min=?,ref_image=?,done=? "
+            "pose_type=?,shot_size=?,aspect=?,camera_params=?,duration_min=?,ref_image=?,scene_props=?,done=? "
             "WHERE id=? AND user_id=?",
             (set_id, title, clean_str(data.get("focal", row["focal"]), 40),
              clean_str(data.get("camera", row["camera"]), 200),
@@ -1375,7 +1387,7 @@ class Handler(BaseHTTPRequestHandler):
              pose_type, shot_size, aspect,
              clean_str(data.get("camera_params", row["camera_params"]), 120),
              clean_int(data.get("duration_min", row["duration_min"]), 10, 1, 180),
-             ref_img, done, shot_id, user["id"]))
+             ref_img, sp_json, done, shot_id, user["id"]))
         self._touch_plan(conn, row["plan_id"])
         conn.commit()
         conn.close()
@@ -1835,11 +1847,12 @@ class Handler(BaseHTTPRequestHandler):
         for sh in new_shots:
             conn.execute(
                 "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,pose,"
-                "guide,pose_type,shot_size,aspect,camera_params,duration_min,sort) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "guide,pose_type,shot_size,aspect,camera_params,duration_min,scene_props,sort) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (plan_id, set_id, user["id"], sh["title"], sh["focal"], sh["camera"],
                  sh["composition"], sh["pose"], sh["guide"], sh["pose_type"],
-                 sh["shot_size"], sh["aspect"], sh["camera_params"], sh["duration_min"], sort))
+                 sh["shot_size"], sh["aspect"], sh["camera_params"], sh["duration_min"],
+                 json.dumps(sh.get("scene_props") or [], ensure_ascii=False), sort))
             sort += 1
         self._touch_plan(conn, plan_id)
         conn.commit()
@@ -1904,11 +1917,12 @@ class Handler(BaseHTTPRequestHandler):
         for sh in new_set["shots"]:
             conn.execute(
                 "INSERT INTO shots(plan_id,set_id,user_id,title,focal,camera,composition,pose,"
-                "guide,pose_type,shot_size,aspect,camera_params,duration_min,sort) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "guide,pose_type,shot_size,aspect,camera_params,duration_min,scene_props,sort) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (plan_id, new_set_id, user["id"], sh["title"], sh["focal"], sh["camera"],
                  sh["composition"], sh["pose"], sh["guide"], sh["pose_type"],
-                 sh["shot_size"], sh["aspect"], sh["camera_params"], sh["duration_min"], shot_sort))
+                 sh["shot_size"], sh["aspect"], sh["camera_params"], sh["duration_min"],
+                 json.dumps(sh.get("scene_props") or [], ensure_ascii=False), shot_sort))
             shot_sort += 1
         added_props = 0
         if req["add_props"] and new_set["props"]:

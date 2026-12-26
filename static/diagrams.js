@@ -1,5 +1,5 @@
 "use strict";
-/* 动态角色分镜脚本图（关节人体姿态 + 语义道具） + 可交互拖拽 2D 布景俯视图 & 打光灯位图引擎 */
+/* 动态角色分镜脚本图（关节人体姿态 + 自动道具图例引擎） + 可交互拖拽 2D 布景俯视图 & 打光灯位图引擎 */
 (function (global) {
   const esc = s => String(s ?? "").replace(/[&<>"']/g, c => (
     { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
@@ -47,7 +47,7 @@
     return /碧蓝档案|blue\s*archive|光环/i.test(text);
   }
 
-  /* ---------- 语义识别：从分镜文案提取姿态、道具、帽子、构图偏移与机位 ---------- */
+  /* ---------- 手持道具 / 帽子 / 情绪识别 ---------- */
   function detectProp(text) {
     if (/水枪|狙击|步枪|手枪|举枪|瞄准|射击|端枪|拔枪|枪/.test(text)) return "watergun";
     if (/剑|太刀|武士刀|长刀|佩剑|匕首|镰刀|大剑|持刀|握剑|持剑/.test(text)) return "sword";
@@ -69,18 +69,130 @@
 
   function detectMood(text) {
     if (/闭眼|沉睡|打盹|睡/.test(text)) return "closed";
-    if (/坚定|锐利|冷酷|酷|别笑太甜|严肃|张力|战斗|战损|瞄准|不松懈/.test(text)) return "determined";
+    if (/坚定|锐利|冷酷|酷|别笑太甜|严肃|张力|战斗|战损|瞄准|不松懈|压迫|半眯|格挡|气场|压向镜头|挑衅|狠/.test(text)) return "determined";
     if (/爽朗|大笑|开心|甜|笑|活泼|欢呼|比耶|俏皮/.test(text)) return "smile";
     return "gentle";
+  }
+
+  /* ---------- 场景图例道具库：自动从分镜文案 + AI scene_props + 方案道具清单识别并绘制 ---------- */
+  const SCENE_PROP_RULES = [
+    { kind: "motorcycle", label: "机车", re: /机车|摩托|重机|哈雷|仿赛|街车|油箱|车侧|脚踏/, defaultPos: "right" },
+    { kind: "car", label: "汽车", re: /汽车|跑车|轿车|引擎盖|车门/, defaultPos: "right" },
+    { kind: "lightbeam", label: "光束", re: /光束|逆光|丁达尔|光柱|射灯|蓝光|轮廓光/, defaultPos: "bg_right" },
+    { kind: "smoke", label: "烟雾", re: /烟雾|雾气|干冰|水雾|烟机/, defaultPos: "bg_right" },
+    { kind: "neon", label: "霓虹灯", re: /霓虹|灯牌|赛博灯|招牌/, defaultPos: "bg_left" },
+    { kind: "backdrop", label: "背景布", re: /灰布|背景布|纱幔|白纱|幕布/, defaultPos: "bg_top" },
+    { kind: "beachball", label: "沙滩球", re: /沙滩球|排球|篮球/, defaultPos: "fg_right" },
+    { kind: "suitcase", label: "行李箱", re: /行李箱|皮箱|手提箱/, defaultPos: "fg_right" },
+    { kind: "fence", label: "铁网/栏杆", re: /铁丝网|铁网|栏杆|围栏|护栏/, defaultPos: "bg_left" },
+    { kind: "window", label: "窗框", re: /窗户|百叶窗|落地窗|窗框/, defaultPos: "bg_right" },
+    { kind: "mirror", label: "全身镜", re: /镜子|全身镜|镜面/, defaultPos: "right" },
+    { kind: "arch", label: "门框/拱门", re: /拱门|门框|鸟居|走廊/, defaultPos: "bg_top" },
+    { kind: "guitar", label: "吉他", re: /吉他|贝斯|电吉他/, defaultPos: "right" },
+    { kind: "skateboard", label: "滑板", re: /滑板|长板/, defaultPos: "fg_left" },
+    { kind: "helmet", label: "头盔", re: /头盔/, defaultPos: "fg_left" },
+    { kind: "clock", label: "挂钟", re: /挂钟|时钟|表盘/, defaultPos: "bg_top" },
+    { kind: "petals", label: "花瓣", re: /花瓣|樱花|落叶|飘雪|花海|花墙/, defaultPos: "bg_top" },
+    { kind: "rain", label: "雨丝", re: /雨夜|下雨|细雨|雨滴/, defaultPos: "bg_top" },
+    { kind: "lamp", label: "路灯/台灯", re: /路灯|街灯|台灯|落地灯/, defaultPos: "left" },
+    { kind: "chair", label: "座椅", re: /折叠椅|椅子|座椅|长椅|沙发|王座/, defaultPos: "center" },
+  ];
+
+  function classifyPropKind(name) {
+    const s = String(name || "");
+    for (const r of SCENE_PROP_RULES) {
+      if (r.re.test(s)) return r.kind;
+    }
+    return "custom";
+  }
+
+  function inferPosFromText(keywordRe, compTxt, fallbackPos) {
+    const txt = String(compTxt || "");
+    // 在关键词前后 22 字窗口中寻找方位词，避免被人物站位词误导
+    const m = txt.match(keywordRe);
+    let win = txt;
+    if (m && typeof m.index === "number") {
+      const s = Math.max(0, m.index - 8);
+      const e = Math.min(txt.length, m.index + m[0].length + 20);
+      win = txt.slice(s, e);
+    }
+    const isDeep = /深处|远景|后景|背景|上方/.test(win);
+    const isFg = /前景|左下|右下|脚边|近景/.test(win);
+    if (/右/.test(win)) return isDeep ? "bg_right" : (isFg ? "fg_right" : "right");
+    if (/左/.test(win)) return isDeep ? "bg_left" : (isFg ? "fg_left" : "left");
+    if (isDeep) return "bg_top";
+    if (isFg) return "fg_right";
+    return fallbackPos || "right";
+  }
+
+  function resolveSceneProps(shot, plan, isPortraitClose) {
+    const out = [];
+    const seen = new Set();
+    const text = `${shot.title || ""} ${shot.composition || ""} ${shot.pose || ""} ${shot.camera || ""} ${shot.guide || ""}`;
+    const compTxt = `${shot.composition || ""} ${shot.pose || ""}`;
+
+    const pushProp = (kind, label, pos, scale) => {
+      const key = kind === "custom" ? `custom:${label}` : kind;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push({ kind, label: compactName(label, 10), pos: pos || "right", scale: scale || 1 });
+    };
+
+    // 1) 优先读取分镜显式配置 / AI 生成的 scene_props
+    let explicit = shot.scene_props;
+    if (typeof explicit === "string") {
+      try { explicit = JSON.parse(explicit); } catch (_) { explicit = []; }
+    }
+    if (Array.isArray(explicit)) {
+      explicit.slice(0, 5).forEach(it => {
+        const name = typeof it === "string" ? it.trim() : String((it && it.name) || "").trim();
+        if (!name) return;
+        const kind = (it && it.icon && SCENE_PROP_RULES.some(r => r.kind === it.icon)) ? it.icon : classifyPropKind(name);
+        const rule = SCENE_PROP_RULES.find(r => r.kind === kind);
+        const pos = (it && it.pos) || inferPosFromText(rule ? rule.re : new RegExp(name.slice(0, 2).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), compTxt, rule ? rule.defaultPos : "right");
+        pushProp(kind, name, pos, (it && Number(it.scale)) || 1);
+      });
+    }
+
+    // 2) 自动扫描分镜文案匹配内置 20+ 场景/氛围道具图例
+    for (const r of SCENE_PROP_RULES) {
+      if (r.kind === "chair") continue; // 座椅由坐姿逻辑精准对齐人物重心绘制
+      if (isPortraitClose && !["smoke", "lightbeam", "neon", "petals", "rain", "backdrop"].includes(r.kind)) continue;
+      if (r.re.test(text)) {
+        const pos = inferPosFromText(r.re, compTxt, r.defaultPos);
+        pushProp(r.kind, r.label, pos, 1);
+      }
+    }
+
+    // 3) 自动关联方案道具清单（plan.props）：只要某道具名在当前分镜中被提及，自动补入图例！
+    const planProps = (plan && Array.isArray(plan.props)) ? plan.props : [];
+    for (const pr of planProps) {
+      const rawName = String(pr.name || "").trim();
+      if (!rawName) continue;
+      const core = rawName.split(/[（(【\[/×x+＋]/)[0].trim();
+      if (core.length < 2) continue;
+      // 跳过服装/纯手持小物（手持武器已绑定在人偶手中）
+      if (/假发|美瞳|鞋|袜|胶带|别针|化妆|衣服|外套|发夹/.test(core)) continue;
+      if (text.includes(core)) {
+        const kind = classifyPropKind(core);
+        if (kind === "chair") continue;
+        if (isPortraitClose && kind === "custom") continue;
+        const safeRe = new RegExp(core.slice(0, 4).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pos = inferPosFromText(safeRe, compTxt, "fg_right");
+        pushProp(kind, core, pos, 1);
+      }
+    }
+    return out.slice(0, 5);
   }
 
   function resolvePoseSpec(shot, plan) {
     const title = shot.title || "";
     const poseTxt = shot.pose || "";
     const compTxt = shot.composition || "";
-    const angleTxt = shot.camera_angle || "";
-    const cueTxt = shot.cue || "";
+    const angleTxt = shot.camera || shot.camera_angle || "";
+    const cueTxt = shot.guide || shot.cue || "";
     const size = shot.shot_size || "";
+    const aspect = shot.aspect || "3:4";
     const text = `${title} ${poseTxt} ${compTxt} ${cueTxt}`;
     const planText = plan ? `${plan.title || ""} ${plan.overview || ""} ${plan.notes || ""}` : "";
     const rawPose = shot.pose_type || "";
@@ -89,18 +201,22 @@
     const hat = detectHat(text, planText);
     const mood = detectMood(text);
     const hasChair = /折叠椅|椅子|座椅|长椅|凳|沙发|坐/.test(text);
-    const hasBeachBall = /沙滩球|排球/.test(text);
     const hasDesk = rawPose === "desk" || rawPose === "sleep" || /趴桌|桌前|书桌|调度桌/.test(text);
-    const hasBokeh = size === "特写" || size === "近景" || /虚化|85mm|大光圈|f\/1\.|f\/2\./i.test(`${compTxt} ${shot.focal || ""} ${shot.exposure || ""}`);
-    const lowAngle = /低角度|仰拍|低机位/.test(`${angleTxt} ${compTxt}`);
+    const hasBokeh = size === "特写" || size === "近景"
+      || /虚化|虚焦|85mm|135mm|大光圈|f\/1\.|f\/2\./i.test(`${compTxt} ${shot.focal || ""} ${shot.camera_params || ""} ${shot.exposure || ""}`);
+    const lowAngle = /低角度|仰拍|低机位|贴地|略微仰角/.test(`${angleTxt} ${compTxt}`);
     const highAngle = /俯拍|高机位|高角度/.test(`${angleTxt} ${compTxt}`);
+    const hasBike = /机车|摩托|重机|油箱|车侧/.test(text);
 
-    // 构图水平偏移（匹配三分法文案）
+    // 构图水平偏移（按人物方位词解析，避免被“机车在右”等道具方位词带偏）
     let xOffset = 0;
-    if (/略偏左|稍偏左/.test(compTxt)) xOffset = -14;
-    else if (/偏左|左三分|左侧/.test(compTxt)) xOffset = -28;
-    else if (/略偏右|稍偏右/.test(compTxt)) xOffset = 14;
-    else if (/偏右|右三分|右侧/.test(compTxt)) xOffset = 28;
+    const wideBoost = aspect === "16:9" ? 1.7 : 1.0;
+    const charLeft = /人物[^，。；]*左|靠在车侧偏左|头部[^，。；]*偏左|略偏左|稍偏左|左三分/.test(compTxt);
+    const charRight = /人物[^，。；]*右|头部[^，。；]*偏右|略偏右|稍偏右|右三分/.test(compTxt);
+    if (/略偏左|稍偏左/.test(compTxt)) xOffset = Math.round(-16 * wideBoost);
+    else if (charLeft) xOffset = Math.round(-36 * wideBoost);
+    else if (/略偏右|稍偏右/.test(compTxt)) xOffset = Math.round(16 * wideBoost);
+    else if (charRight) xOffset = Math.round(36 * wideBoost);
 
     let pose = "stand_natural";
     let tag = "自然站姿";
@@ -109,6 +225,12 @@
       pose = "jump"; tag = "动态跳跃";
     } else if (/举枪|瞄准|端枪|射击|举水枪|双手举/.test(text)) {
       pose = "aim"; tag = "举枪瞄准";
+    } else if ((size === "特写" || size === "近景") && /握拳|拳头|指节/.test(text)) {
+      pose = "fist_closeup"; tag = "握拳特写";
+    } else if (/格挡|挡一拳|手背朝外|防卫架势/.test(text)) {
+      pose = "guard"; tag = "抬手格挡";
+    } else if (hasBike && /靠|搭在油箱|脚踏|压/.test(text) && !/背影|背身|走向/.test(text)) {
+      pose = "lean_bike"; tag = "侧身靠机车";
     } else if (/坐|折叠椅|椅背|长椅|沙发/.test(text) || rawPose === "sit") {
       pose = "sit_chair"; tag = hasChair ? "坐姿·座椅" : "坐姿";
     } else if (/趴桌|打盹|睡/.test(text) || rawPose === "sleep") {
@@ -127,13 +249,15 @@
       pose = "run"; tag = "奔跑动态";
     } else if (/背靠背/.test(text) || rawPose === "backtoback") {
       pose = "backtoback"; tag = "背靠背";
-    } else if (/背影|走远|离开|远去/.test(text) || rawPose === "walkaway") {
+    } else if (/背影|背身|走远|走向|离开|远去/.test(text) || rawPose === "walkaway") {
       pose = "walkaway"; tag = "背影前行";
     } else if (/回眸|回头|侧背/.test(text)) {
       pose = "glance_back"; tag = "回眸侧身";
     } else if (/抱胸|交叉|双臂抱/.test(text)) {
       pose = "arms_crossed"; tag = "抱胸气场";
-    } else if (/靠墙|倚靠|斜靠/.test(text)) {
+    } else if (/双拳|握拳|微微外张|胸肩展开/.test(text)) {
+      pose = "power_stand"; tag = "握拳气场";
+    } else if (/靠墙|倚靠|斜靠|靠车/.test(text)) {
       pose = "lean"; tag = "倚靠放松";
     } else if (/伸手|指向|递|拉手/.test(text) || rawPose === "reach") {
       pose = "reach"; tag = "伸手互动";
@@ -158,7 +282,6 @@
     return {
       pose, tag, prop, hat, mood,
       hasChair: hasChair || pose === "sit_chair",
-      hasBeachBall,
       hasDesk,
       hasBokeh,
       lowAngle,
@@ -168,20 +291,19 @@
       weaponRaised: pose === "jump" && /举武器|举起|向上/.test(text),
       weaponShoulder: pose === "sit_chair" && /靠肩|扛/.test(text),
       armChairBack: pose === "sit_chair" && /搭椅背|扶椅/.test(text),
-      akimboLeft: /左手叉腰/.test(text),
-      akimboRight: /右手叉腰/.test(text),
+      beamBlue: /蓝|青|赛博|冷光/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
+      beamWarm: /暖|橙|夕阳|黄昏|金/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
       lookSide: /看向画外|看侧方|望向远处/.test(text) ? "right" : "cam",
-      headTilt: /头微侧|歪头/.test(text) ? -7 : (pose === "glance_back" ? 6 : (pose === "aim" ? -4 : 0)),
+      headTilt: /头微侧|歪头/.test(text) ? -7 : (pose === "glance_back" ? 6 : (pose === "aim" || pose === "lean_bike" ? -4 : 0)),
     };
   }
 
-  /* ---------- 道具矢量绘制（绑定手部坐标与朝向） ---------- */
+  /* ---------- 手持道具矢量绘制（绑定手部坐标与朝向） ---------- */
   function drawHeldProp(type, hx, hy, angleDeg, u, accent) {
     if (!type) return "";
     const sc = u * 0.95;
     let body = "";
     if (type === "watergun" || type === "weapon") {
-      // 精致水枪/便携武器剪影（握把 + 储水仓 + 枪身 + 枪口高光）
       body = `
         <path d="M-2 -1 L-4 9.5 L3 9.5 L4 1 Z" fill="#32485f" stroke="#182638" stroke-width="1.3" stroke-linejoin="round"/>
         <rect x="-5" y="-7.5" width="26" height="8.5" rx="3" fill="#4696d8" stroke="#1b3c5c" stroke-width="1.4"/>
@@ -228,7 +350,289 @@
     return `<g transform="translate(${hx.toFixed(1)} ${hy.toFixed(1)}) rotate(${angleDeg.toFixed(1)}) scale(${(sc / 1.85).toFixed(3)})">${body}</g>`;
   }
 
-  /* ---------- 关节人体姿态绘制（可清晰分辨弯肘/曲膝/坐姿/跳姿/手势/表情） ---------- */
+  /* ---------- 场景与氛围道具图例矢量库（20+ 内置道具 + 任意自定义道具占位图例） ---------- */
+  function drawMotorcycle(cx, baseY, scale = 1.0, flip = false, label = "机车") {
+    const dir = flip ? -1 : 1; // 默认车头朝左（适合人站车左侧、手搭油箱）
+    return `<g transform="translate(${cx.toFixed(1)} ${baseY.toFixed(1)}) scale(${(scale * dir).toFixed(3)} ${scale.toFixed(3)})">
+      <ellipse cx="0" cy="1" rx="68" ry="6.5" fill="rgba(18,32,48,0.18)"/>
+      <!-- 后轮与前轮（双层轮毂+辐条） -->
+      <g transform="translate(42 -22)">
+        <circle r="21" fill="#263240" stroke="#101822" stroke-width="2"/>
+        <circle r="13" fill="#cfd9e3" stroke="#3c4f63" stroke-width="1.5"/>
+        <circle r="5" fill="#4e6278"/>
+        <path d="M-12 0 H12 M0 -12 V12 M-8.5 -8.5 L8.5 8.5 M8.5 -8.5 L-8.5 8.5" stroke="#53687e" stroke-width="1.3"/>
+      </g>
+      <g transform="translate(-44 -22)">
+        <circle r="21" fill="#263240" stroke="#101822" stroke-width="2"/>
+        <circle r="13" fill="#cfd9e3" stroke="#3c4f63" stroke-width="1.5"/>
+        <circle r="5" fill="#4e6278"/>
+        <path d="M-12 0 H12 M0 -12 V12 M-8.5 -8.5 L8.5 8.5 M8.5 -8.5 L-8.5 8.5" stroke="#53687e" stroke-width="1.3"/>
+      </g>
+      <!-- 排气管与脚踏 -->
+      <path d="M6 -18 L50 -25 L54 -20 L10 -12 Z" fill="#9fb0c2" stroke="#2c3e50" stroke-width="1.3"/>
+      <line x1="2" y1="-16" x2="10" y2="0" stroke="#2c3e50" stroke-width="2.4" stroke-linecap="round"/>
+      <rect x="-4" y="-18" width="12" height="4" rx="1.5" fill="#3a4c60"/>
+      <!-- 发动机与车架 -->
+      <path d="M-24 -26 L18 -26 L26 -42 L-16 -46 Z" fill="#33465c" stroke="#172434" stroke-width="1.5" stroke-linejoin="round"/>
+      <!-- 前叉与减震 -->
+      <line x1="-44" y1="-22" x2="-24" y2="-66" stroke="#8ea2b8" stroke-width="4" stroke-linecap="round"/>
+      <line x1="-44" y1="-22" x2="-24" y2="-66" stroke="#233245" stroke-width="1.4"/>
+      <!-- 运动导流罩、油箱与座垫 -->
+      <path d="M-46 -46 Q-34 -68 -14 -64 L10 -52 L48 -56 L58 -48 L22 -36 L-12 -38 L-34 -42 Z"
+            fill="#563c78" stroke="#1e1730" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M-14 -56 Q2 -64 18 -54 L10 -46 L-10 -47 Z" fill="#8e5ea2" stroke="#261b3a" stroke-width="1.2"/>
+      <path d="M12 -49 Q28 -44 46 -53 L40 -45 L14 -43 Z" fill="#1e2a38"/>
+      <!-- 风挡与手把 -->
+      <path d="M-36 -60 Q-26 -76 -16 -72 L-22 -58 Z" fill="#82d4f7" opacity="0.72" stroke="#1b3c5c" stroke-width="1.2"/>
+      <line x1="-24" y1="-65" x2="-14" y2="-69" stroke="#1c2a3a" stroke-width="3.2" stroke-linecap="round"/>
+      <!-- 前大灯与微弱车灯束 -->
+      <polygon points="-45,-49 -64,-57 -64,-39" fill="#ffeaa7" opacity="0.34"/>
+      <ellipse cx="-44" cy="-49" rx="4.5" ry="3.2" fill="#fff5cc" stroke="#d49b27" stroke-width="1.1"/>
+      <circle cx="52" cy="-50" r="2.6" fill="#ff5e57"/>
+    </g>
+    <rect x="${(cx - 18).toFixed(1)}" y="${(baseY - 12).toFixed(1)}" width="36" height="14" rx="4" fill="rgba(255,255,255,0.82)"/>
+    <text x="${cx.toFixed(1)}" y="${(baseY - 2).toFixed(1)}" text-anchor="middle" font-size="9" font-weight="600" fill="#3a4c60">${esc(label)}</text>`;
+  }
+
+  function drawCar(cx, baseY, scale = 1.0, label = "汽车") {
+    return `<g transform="translate(${cx.toFixed(1)} ${baseY.toFixed(1)}) scale(${scale.toFixed(3)})">
+      <ellipse cx="0" cy="1" rx="74" ry="6" fill="rgba(18,32,48,0.16)"/>
+      <path d="M-66 -14 L-60 -34 L-32 -54 L26 -54 L52 -34 L68 -24 L68 -14 Z" fill="#3a526e" stroke="#182638" stroke-width="1.8" stroke-linejoin="round"/>
+      <path d="M-28 -50 L22 -50 L42 -34 L-44 -34 Z" fill="#b8d4ec" opacity="0.82" stroke="#1f3448" stroke-width="1.2"/>
+      <circle cx="-40" cy="-14" r="14" fill="#222e3c" stroke="#101822" stroke-width="1.8"/><circle cx="-40" cy="-14" r="7" fill="#cfd9e3"/>
+      <circle cx="40" cy="-14" r="14" fill="#222e3c" stroke="#101822" stroke-width="1.8"/><circle cx="40" cy="-14" r="7" fill="#cfd9e3"/>
+      <rect x="-66" y="-26" width="8" height="5" rx="2" fill="#ffeaa7"/>
+    </g>
+    <text x="${cx.toFixed(1)}" y="${(baseY + 13).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="#465c72" opacity="0.88">${esc(label)}</text>`;
+  }
+
+  function drawSmoke(cx, cy, scale = 1.0, night = false) {
+    const col = night ? "#9ec5ea" : "#b8cadc";
+    return `<g transform="translate(${cx.toFixed(1)} ${cy.toFixed(1)}) scale(${scale.toFixed(3)})" opacity="${night ? "0.28" : "0.42"}">
+      <ellipse cx="-26" cy="6" rx="34" ry="15" fill="${col}"/>
+      <ellipse cx="4" cy="-4" rx="40" ry="19" fill="${col}"/>
+      <ellipse cx="34" cy="8" rx="30" ry="14" fill="${col}"/>
+      <ellipse cx="14" cy="14" rx="46" ry="13" fill="#ffffff" opacity="0.45"/>
+    </g>`;
+  }
+
+  function drawLightBeam(pos, spec, night) {
+    const col = spec.beamBlue ? "#54a0ff" : (spec.beamWarm ? "#feca57" : (night ? "#82d4f7" : "#a8d2f0"));
+    const fromLeft = pos === "left" || pos === "bg_left" || pos === "fg_left";
+    const pts = fromLeft
+      ? "0,0 135,0 245,250 65,250"
+      : "265,0 400,0 335,250 155,250";
+    const pts2 = fromLeft
+      ? "35,0 105,0 195,250 110,250"
+      : "295,0 365,0 290,250 205,250";
+    return `<g opacity="${night ? "0.24" : "0.20"}">
+      <polygon points="${pts}" fill="${col}"/>
+      <polygon points="${pts2}" fill="#ffffff" opacity="0.5"/>
+    </g>`;
+  }
+
+  function drawBackdropFabric(night) {
+    const c = night ? "#2b425f" : "#cfdbe8";
+    return `<g opacity="0.45">
+      <path d="M0 0 H400 V58 Q330 74 260 54 T120 60 T0 48 Z" fill="${c}"/>
+      <path d="M80 0 Q96 34 86 64 M200 0 Q212 36 198 62 M318 0 Q306 34 322 66" fill="none" stroke="${night ? "#4e6d94" : "#9db3c9"}" stroke-width="1.6"/>
+    </g>`;
+  }
+
+  function drawForegroundFist(x, y, scale = 1.0, darkCol = "#1d543a") {
+    return `<g transform="translate(${x.toFixed(1)} ${y.toFixed(1)}) scale(${scale.toFixed(3)})">
+      <ellipse cx="2" cy="34" rx="28" ry="12" fill="rgba(22,40,63,0.16)"/>
+      <!-- 前臂透视延伸 -->
+      <path d="M-24 60 L-10 12 L22 18 L12 62 Z" fill="#ffe6cb" stroke="${darkCol}" stroke-width="2" stroke-linejoin="round"/>
+      <!-- 握拳主体 + 四指关节轮廓 -->
+      <rect x="-24" y="-22" width="52" height="38" rx="14" fill="#ffe6cb" stroke="${darkCol}" stroke-width="2.2"/>
+      <path d="M-14 -21 V-2 M-1 -22 V-1 M12 -21 V-2" stroke="${darkCol}" stroke-width="1.6" stroke-linecap="round"/>
+      <!-- 指节高光与拇指扣压 -->
+      <path d="M-19 -2 Q-12 4 -5 -2 M-5 -2 Q2 4 9 -2 M9 -2 Q16 4 23 -2" fill="none" stroke="#d49b76" stroke-width="1.5" stroke-linecap="round"/>
+      <path d="M-20 4 Q-2 -6 18 4 Q16 14 -6 14 Q-22 14 -20 4 Z" fill="#f7d5b2" stroke="${darkCol}" stroke-width="1.8"/>
+    </g>`;
+  }
+
+  function drawCustomPropMarker(cx, baseY, label, night) {
+    const w = Math.max(54, Math.min(96, textCols(label) * 6 + 22));
+    const h = 38;
+    const x = cx - w / 2, y = baseY - h;
+    return `<g opacity="0.92">
+      <ellipse cx="${cx.toFixed(1)}" cy="${(baseY + 1).toFixed(1)}" rx="${(w * 0.45).toFixed(1)}" ry="4" fill="rgba(22,40,63,0.14)"/>
+      <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(0)}" height="${h}" rx="7"
+            fill="${night ? "rgba(44,74,110,0.68)" : "rgba(255,255,255,0.85)"}"
+            stroke="${night ? "#82d4f7" : "#3a5b7c"}" stroke-width="1.5" stroke-dasharray="5 3"/>
+      <text x="${cx.toFixed(1)}" y="${(y + 16).toFixed(1)}" text-anchor="middle" font-size="11" fill="${night ? "#9fd8a8" : "#2f7d57"}">📦</text>
+      <text x="${cx.toFixed(1)}" y="${(y + 30).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="${night ? "#e5f0ff" : "#25384b"}">${esc(label)}</text>
+    </g>`;
+  }
+
+  function renderScenePropItem(item, ctx) {
+    const { floorY, aspect, night, spec, centerX } = ctx;
+    const isWide = aspect === "16:9";
+    const leftEdge = isWide ? 82 : 142;
+    const rightEdge = isWide ? 314 : 258;
+    const bgRightX = isWide ? 306 : 254;
+    const bgLeftX = isWide ? 94 : 146;
+    const posX = (pos) => {
+      if (pos === "left" || pos === "fg_left") return leftEdge;
+      if (pos === "bg_left") return bgLeftX;
+      if (pos === "bg_right") return bgRightX;
+      if (pos === "center") return 200;
+      return rightEdge;
+    };
+    const isBg = item.pos === "bg_right" || item.pos === "bg_left" || item.pos === "bg_top";
+    const isFg = item.pos === "fg_left" || item.pos === "fg_right";
+    const base = isBg ? (floorY - 26) : (isFg ? (floorY + 6) : (floorY + 3));
+    const px = posX(item.pos);
+
+    switch (item.kind) {
+      case "motorcycle": {
+        const bikeScale = isBg ? 0.68 : (isWide ? 1.02 : 0.88);
+        // 靠机车时让机车精准贴合人物右侧油箱位置
+        const bx = (!isBg && spec.pose === "lean_bike") ? Math.min(315, centerX + 104) : px;
+        const flip = item.pos === "left" || item.pos === "bg_left" || item.pos === "fg_left";
+        return { layer: isBg ? "back" : "mid", svg: drawMotorcycle(bx, base, bikeScale, flip, item.label) };
+      }
+      case "car":
+        return { layer: "back", svg: drawCar(px, base, isBg ? 0.72 : 0.95, item.label) };
+      case "lightbeam":
+        return { layer: "back", svg: drawLightBeam(item.pos, spec, night) };
+      case "smoke": {
+        const sy = item.pos === "bg_top" ? 72 : (isFg ? floorY - 12 : 132);
+        const sx = item.pos === "bg_top" ? 200 : px;
+        return { layer: isFg ? "front" : "back", svg: drawSmoke(sx, sy, isWide ? 1.2 : 1.0, night) };
+      }
+      case "backdrop":
+        return { layer: "back", svg: drawBackdropFabric(night) };
+      case "beachball":
+        return { layer: "front", svg: drawBeachBall(item.pos.includes("left") ? 132 : 268, Math.min(208, floorY - 2), 14) };
+      case "suitcase":
+        return {
+          layer: isFg ? "front" : "back",
+          svg: `<g transform="translate(${px} ${base})">
+            <rect x="-20" y="-28" width="40" height="28" rx="4" fill="#8b5a3c" stroke="#4a2e1d" stroke-width="1.5"/>
+            <path d="M-8 -28 V-34 H8 V-28" fill="none" stroke="#4a2e1d" stroke-width="2"/>
+            <line x1="-10" y1="-28" x2="-10" y2="0" stroke="#d4a359" stroke-width="2.2"/>
+            <line x1="10" y1="-28" x2="10" y2="0" stroke="#d4a359" stroke-width="2.2"/>
+          </g>`,
+        };
+      case "neon":
+        return {
+          layer: "back",
+          svg: `<g transform="translate(${px} 70)">
+            <rect x="-32" y="-16" width="64" height="30" rx="5" fill="rgba(22,36,56,0.8)" stroke="#ff6b9d" stroke-width="2"/>
+            <line x1="-22" y1="-4" x2="22" y2="-4" stroke="#54e8ff" stroke-width="2.2" stroke-linecap="round"/>
+            <line x1="-16" y1="5" x2="16" y2="5" stroke="#ff9ff3" stroke-width="2" stroke-linecap="round"/>
+          </g>`,
+        };
+      case "fence":
+        return {
+          layer: "back",
+          svg: `<g opacity="0.45" stroke="#5d7083" stroke-width="1.3">
+            <rect x="24" y="42" width="352" height="168" fill="none" stroke-width="2"/>
+            ${[60, 110, 160, 210, 260, 310, 340].map(x => `<line x1="${x}" y1="42" x2="${x}" y2="210"/>`).join("")}
+            <line x1="24" y1="98" x2="376" y2="98"/><line x1="24" y1="154" x2="376" y2="154"/>
+          </g>`,
+        };
+      case "window":
+        return {
+          layer: "back",
+          svg: `<g transform="translate(${px} 96)" opacity="0.72">
+            <rect x="-30" y="-44" width="60" height="88" rx="3" fill="#ffffff" stroke="#536b82" stroke-width="2"/>
+            <line x1="0" y1="-44" x2="0" y2="44" stroke="#536b82" stroke-width="1.6"/>
+            <line x1="-30" y1="0" x2="30" y2="0" stroke="#536b82" stroke-width="1.6"/>
+          </g>`,
+        };
+      case "mirror":
+        return {
+          layer: "back",
+          svg: `<g transform="translate(${px} ${base})">
+            <rect x="-20" y="-118" width="40" height="114" rx="18" fill="#dfeef9" stroke="#5b6f82" stroke-width="2.5"/>
+            <line x1="-10" y1="-98" x2="8" y2="-76" stroke="#ffffff" stroke-width="3" opacity="0.8" stroke-linecap="round"/>
+          </g>`,
+        };
+      case "arch":
+        return {
+          layer: "back",
+          svg: `<path d="M110 ${floorY} V76 A90 54 0 0 1 290 76 V${floorY}" fill="none" stroke="${night ? "#4a6d94" : "#8da3b8"}" stroke-width="6" opacity="0.55"/>`,
+        };
+      case "guitar":
+        return {
+          layer: "mid",
+          svg: `<g transform="translate(${px} ${base}) rotate(-12)">
+            <ellipse cx="0" cy="-16" rx="14" ry="16" fill="#d3834b" stroke="#5e3315" stroke-width="1.5"/>
+            <circle cx="0" cy="-18" r="4" fill="#3a200d"/>
+            <rect x="-2.5" y="-66" width="5" height="38" fill="#5e3315"/>
+            <rect x="-4.5" y="-74" width="9" height="10" rx="2" fill="#3a200d"/>
+          </g>`,
+        };
+      case "skateboard":
+        return {
+          layer: "front",
+          svg: `<g transform="translate(${px} ${base})">
+            <rect x="-24" y="-8" width="48" height="6" rx="3" fill="#e67e22" stroke="#5e3315" stroke-width="1.3"/>
+            <circle cx="-14" cy="-1" r="3.2" fill="#2c3e50"/><circle cx="14" cy="-1" r="3.2" fill="#2c3e50"/>
+          </g>`,
+        };
+      case "helmet":
+        return {
+          layer: "front",
+          svg: `<g transform="translate(${px} ${base})">
+            <path d="M-12 0 A12 12 0 1 1 12 0 Z" fill="#32485f" stroke="#141f2c" stroke-width="1.5"/>
+            <path d="M-10 -6 H6 Q10 -6 10 -1 H-10 Z" fill="#74b9ff" stroke="#141f2c" stroke-width="1.1"/>
+          </g>`,
+        };
+      case "clock":
+        return {
+          layer: "back",
+          svg: `<g transform="translate(200 52)" opacity="0.78">
+            <circle r="16" fill="#ffffff" stroke="#3c556e" stroke-width="2"/>
+            <line x1="0" y1="0" x2="0" y2="-9" stroke="#1f3448" stroke-width="1.8" stroke-linecap="round"/>
+            <line x1="0" y1="0" x2="7" y2="3" stroke="#1f3448" stroke-width="1.5" stroke-linecap="round"/>
+          </g>`,
+        };
+      case "petals":
+        return {
+          layer: "front",
+          svg: `<g fill="#f7a8b8" opacity="0.78">
+            <ellipse cx="92" cy="58" rx="5" ry="2.6" transform="rotate(28 92 58)"/>
+            <ellipse cx="146" cy="92" rx="4.5" ry="2.4" transform="rotate(-22 146 92)"/>
+            <ellipse cx="272" cy="64" rx="5.5" ry="2.8" transform="rotate(35 272 64)"/>
+            <ellipse cx="310" cy="128" rx="4.5" ry="2.3" transform="rotate(-18 310 128)"/>
+            <ellipse cx="116" cy="158" rx="4.5" ry="2.3" transform="rotate(15 116 158)"/>
+          </g>`,
+        };
+      case "rain":
+        return {
+          layer: "front",
+          svg: `<g stroke="#82b8e8" stroke-width="1.2" opacity="0.48" stroke-linecap="round">
+            ${[[60, 40], [110, 80], [160, 30], [230, 60], [285, 42], [330, 95], [90, 150], [305, 160]].map(([x, y]) =>
+              `<line x1="${x}" y1="${y}" x2="${x - 10}" y2="${y + 24}"/>`).join("")}
+          </g>`,
+        };
+      case "lamp":
+        return {
+          layer: "back",
+          svg: `<g transform="translate(${px} ${floorY})">
+            <line x1="0" y1="0" x2="0" y2="-136" stroke="#3c4f63" stroke-width="3.2"/>
+            <path d="M0 -136 Q16 -144 26 -132" fill="none" stroke="#3c4f63" stroke-width="2.6"/>
+            <circle cx="26" cy="-129" r="6" fill="#ffeaa7"/>
+            <polygon points="26,-123 6,-20 46,-20" fill="#ffeaa7" opacity="0.16"/>
+          </g>`,
+        };
+      default: {
+        const side = px >= 200 ? "R" : "L";
+        const idx = ctx.customSlot[side] || 0;
+        ctx.customSlot[side] = idx + 1;
+        const shiftX = idx * (side === "R" ? -74 : 74);
+        const shiftY = (idx % 2) * -22;
+        return { layer: isFg ? "front" : "back", svg: drawCustomPropMarker(px + shiftX, base + shiftY, item.label, night) };
+      }
+    }
+  }
+
+  /* ---------- 关节人体姿态绘制（含靠机车/格挡/握拳气场/握拳特写等 22 种姿态） ---------- */
   function drawLimb(p0, p1, p2, w1, w2, fillCol, darkCol, endType) {
     const seg = (a, b, w) => `
       <line x1="${a[0].toFixed(1)}" y1="${a[1].toFixed(1)}" x2="${b[0].toFixed(1)}" y2="${b[1].toFixed(1)}"
@@ -239,6 +643,8 @@
     let tip = "";
     if (endType === "hand") {
       tip = `<circle cx="${p2[0].toFixed(1)}" cy="${p2[1].toFixed(1)}" r="${(w2 * 0.62).toFixed(1)}" fill="#ffe3c4" stroke="${darkCol}" stroke-width="1.1"/>`;
+    } else if (endType === "fist") {
+      tip = `<rect x="${(p2[0] - w2 * 0.72).toFixed(1)}" y="${(p2[1] - w2 * 0.68).toFixed(1)}" width="${(w2 * 1.44).toFixed(1)}" height="${(w2 * 1.36).toFixed(1)}" rx="2.5" fill="#ffe3c4" stroke="${darkCol}" stroke-width="1.3"/>`;
     } else if (endType === "footL" || endType === "footR") {
       const dir = endType === "footR" ? 1 : -1;
       const fw = Math.max(5.5, w2 * 1.45);
@@ -262,11 +668,9 @@
     const u = h / 100;
     const P = (x, y) => [cx + x * u * mirror, baseY + y * u];
 
-    // 默认身体关键点（以 baseY=0 为地面，向上为负）
     let dy = 0;
     let bodyShiftX = 0;
-    let torsoTilt = 0; // 上半身微倾（+向右）
-    let shoulderW = 11.2;
+    let torsoTilt = 0;
     let hipW = 9.0;
     let headY = -88;
     let neckY = -77;
@@ -274,26 +678,58 @@
     let waistY = -54;
     let hipY = -45;
     let backView = false;
+    let handEndL = "hand", handEndR = "hand";
 
-    // 关节默认值（自然微曲站姿 contrapposto）
     let shL = [-11.2, -72], elL = [-16.5, -55], haL = [-14.0, -39];
     let shR = [11.2, -72], elR = [16.0, -56], haR = [14.5, -40];
     let hpL = [-5.8, -45], knL = [-8.2, -23], ftL = [-9.5, -2];
     let hpR = [5.8, -45], knR = [7.6, -23], ftR = [10.5, -2];
 
-    let heldProp = null; // { type, hand: 'L'|'R', angle }
+    let heldProp = null;
     let shadowScale = 1.0;
     let extraFx = "";
 
     switch (pose) {
+      case "lean_bike":
+        // 侧身靠机车：上身微倾靠向右侧机车，右手伸出搭在油箱上，右脚抬起踩在脚踏上，左手垂落握拳
+        torsoTilt = 7;
+        shL = [-9, -71]; elL = [-17, -54]; haL = [-16, -37]; handEndL = "fist";
+        shR = [11, -71]; elR = [28, -56]; haR = [44, -42]; // 右手搭在右侧机车油箱上
+        hpL = [-6, -45]; knL = [-11, -23]; ftL = [-15, -2]; // 重心后脚踩地
+        hpR = [6, -45]; knR = [21, -28]; ftR = [31, -13];   // 右脚踩上机车脚踏
+        break;
+
+      case "guard":
+        // 格挡半身架势：身体侧转，一手抬到肩前格挡（手背朝外），另一手护肋，气场拉满
+        torsoTilt = -4;
+        shL = [-10, -72]; elL = [-18, -55]; haL = [-7, -46]; handEndL = "fist";
+        shR = [10, -72]; elR = [20, -61]; haR = [6, -77]; handEndR = "fist"; // 抬手至肩前格挡
+        hpL = [-6, -45]; knL = [-9, -23]; ftL = [-12, -2];
+        hpR = [6, -45]; knR = [9, -23]; ftR = [13, -2];
+        break;
+
+      case "power_stand":
+        // 超低机位气场站姿：双脚分开一脚宽，双拳垂在身侧微微外张，胸肩展开
+        shL = [-12, -72]; elL = [-21, -56]; haL = [-23, -39]; handEndL = "fist";
+        shR = [12, -72]; elR = [21, -56]; haR = [23, -39]; handEndR = "fist";
+        hpL = [-6.5, -45]; knL = [-11, -23]; ftL = [-15, -2];
+        hpR = [6.5, -45]; knR = [11, -23]; ftR = [15, -2];
+        break;
+
+      case "fist_closeup":
+        // 特写握拳：主体脸在上方，手臂配合前景大拳头
+        shL = [-11.5, -72]; elL = [-18, -58]; haL = [-14, -72]; handEndL = "fist";
+        shR = [11.5, -72]; elR = [16, -56]; haR = [13, -41];
+        break;
+
       case "jump":
         dy = -16 * u;
         shadowScale = 0.62;
         torsoTilt = 3;
-        shL = [-11, -72]; elL = [-22, -62]; haL = [-31, -50]; // 左手向后摆
-        shR = [11, -72]; elR = [20, -86]; haR = [24, -101];   // 右手举起向上
-        hpL = [-6, -45]; knL = [-16, -28]; ftL = [-8, -11];   // 左膝屈
-        hpR = [6, -45]; knR = [18, -32]; ftR = [25, -15];     // 右膝前屈离地
+        shL = [-11, -72]; elL = [-22, -62]; haL = [-31, -50];
+        shR = [11, -72]; elR = [20, -86]; haR = [24, -101];
+        hpL = [-6, -45]; knL = [-16, -28]; ftL = [-8, -11];
+        hpR = [6, -45]; knR = [18, -32]; ftR = [25, -15];
         if (spec.prop) heldProp = { type: spec.prop, hand: "R", angle: -42 };
         extraFx = `
           <path d="M${(cx - 28 * u).toFixed(1)} ${(baseY - 10 * u).toFixed(1)} Q${cx.toFixed(1)} ${(baseY + 2 * u).toFixed(1)} ${(cx + 28 * u).toFixed(1)} ${(baseY - 10 * u).toFixed(1)}" fill="none" stroke="${col}" stroke-width="1.8" stroke-dasharray="4 4" opacity="0.55"/>
@@ -302,9 +738,7 @@
         break;
 
       case "aim":
-        // 3/4 侧身双手举枪/武器瞄准右上方，头转向镜头
         torsoTilt = -3;
-        shoulderW = 9.5;
         shL = [-9, -72]; elL = [3, -64]; haL = [19, -71];
         shR = [9, -72]; elR = [17, -60]; haR = [26, -73];
         hpL = [-6, -45]; knL = [-10, -23]; ftL = [-13, -2];
@@ -314,9 +748,8 @@
         break;
 
       case "hold_hip":
-        // 自信站姿：左手叉腰，右手持武器自然下垂
         torsoTilt = -2;
-        shL = [-11.2, -72]; elL = [-21.5, -59]; haL = [-10.5, -50]; // 明显叉腰三角
+        shL = [-11.2, -72]; elL = [-21.5, -59]; haL = [-10.5, -50];
         shR = [11.2, -72]; elR = [17.5, -55]; haR = [16.5, -39];
         hpL = [-6, -45]; knL = [-9, -23]; ftL = [-11, -2];
         hpR = [6, -45]; knR = [8, -23]; ftR = [11, -2];
@@ -333,40 +766,37 @@
         break;
 
       case "hat_tip":
-        // 手轻扶帽檐（特写/半身极清晰！）
-        shL = [-11.5, -72]; elL = [-21, -66]; haL = [-13, -92]; // 左手抬起轻扶帽檐
+        shL = [-11.5, -72]; elL = [-21, -66]; haL = [-13, -92];
         shR = [11.5, -72]; elR = [16, -56]; haR = [14, -40];
         break;
 
       case "chin_rest":
-        shL = [-11.5, -72]; elL = [-19, -62]; haL = [-7, -81]; // 托腮
+        shL = [-11.5, -72]; elL = [-19, -62]; haL = [-7, -81];
         shR = [11.5, -72]; elR = [16, -56]; haR = [13, -40];
         break;
 
       case "v_sign":
-        shL = [-11.5, -72]; elL = [-20, -61]; haL = [-14, -82]; // 脸旁比耶/敬礼
+        shL = [-11.5, -72]; elL = [-20, -61]; haL = [-14, -82];
         shR = [11.5, -72]; elR = [19, -58]; haR = [10, -49];
         break;
 
       case "sit_chair":
       case "vault":
-        // 真实坐姿：重心下沉到椅面 (-32u)，双腿并拢斜放，一手搭椅背，一手持道具靠肩或轻放膝上
         headY = -78; neckY = -67; shY = -62; waistY = -44; hipY = -34;
         torsoTilt = -2;
         shL = [-10.5, -62];
         if (spec.weaponShoulder || spec.prop) {
-          elL = [-18, -50]; haL = [-12, -62]; // 持道具靠肩
+          elL = [-18, -50]; haL = [-12, -62];
           if (spec.prop) heldProp = { type: spec.prop, hand: "L", angle: -125 };
         } else {
           elL = [-16, -46]; haL = [-6, -34];
         }
         shR = [10.5, -62];
         if (spec.armChairBack) {
-          elR = [20, -56]; haR = [23, -47]; // 右手搭在椅背
+          elR = [20, -56]; haR = [23, -47];
         } else {
           elR = [16, -46]; haR = [8, -34];
         }
-        // 双腿并拢斜放（大腿前伸 + 膝盖明显弯折 + 小腿斜下）
         hpL = [-5, -34]; knL = [-15, -24]; ftL = [-22, -2];
         hpR = [4, -34]; knR = [-7, -23]; ftR = [-12, -2];
         break;
@@ -393,15 +823,14 @@
 
       case "walkaway":
         backView = true;
-        shL = [-11, -72]; elL = [-15, -56]; haL = [-12, -41];
-        shR = [11, -72]; elR = [17, -58]; haR = [22, -70]; // 背影轻轻挥手
-        hpL = [-5, -45]; knL = [-7, -23]; ftL = [-8, -2];
-        hpR = [5, -45]; knR = [9, -24]; ftR = [13, -7];
+        shL = [-11, -72]; elL = [-16, -56]; haL = [-13, -40];
+        shR = [11, -72]; elR = [17, -56]; haR = [19, -43];
+        hpL = [-5, -45]; knL = [-8, -23]; ftL = [-10, -2];
+        hpR = [5, -45]; knR = [10, -24]; ftR = [14, -7];
         break;
 
       case "glance_back":
         torsoTilt = 4;
-        shoulderW = 9.8;
         shL = [-9.5, -72]; elL = [-14, -56]; haL = [-11, -41];
         shR = [9.5, -72]; elR = [14, -57]; haR = [10, -45];
         hpL = [-5, -45]; knL = [-7, -23]; ftL = [-9, -2];
@@ -428,7 +857,7 @@
         shL = [-13, -71]; elL = [-20, -56]; haL = [-17, -42];
         shR = [8, -72]; elR = [15, -58]; haR = [9, -49];
         hpL = [-6, -45]; knL = [-9, -23]; ftL = [-11, -2];
-        hpR = [5, -45]; knR = [3, -22]; ftR = [-4, -3]; // 轻交叉脚
+        hpR = [5, -45]; knR = [3, -22]; ftR = [-4, -3];
         break;
 
       case "cheer":
@@ -462,7 +891,6 @@
 
       case "backtoback":
         torsoTilt = -6;
-        shoulderW = 9.0;
         shL = [-9, -72]; elL = [-14, -56]; haL = [3, -57];
         shR = [8, -72]; elR = [12, -56]; haR = [-5, -59];
         hpL = [-5, -45]; knL = [-8, -23]; ftL = [-10, -2];
@@ -487,7 +915,6 @@
         break;
 
       default:
-        // 自然 S 形微微重心偏移站姿（绝非僵硬火柴人）
         torsoTilt = -1.5;
         shL = [-11.2, -72]; elL = [-17.5, -56]; haL = [-14, -41];
         shR = [11.2, -72]; elR = [18, -58]; haR = [12, -47];
@@ -503,11 +930,9 @@
     const wUpperLeg = Math.max(4.4, 5.4 * u);
     const wLowerLeg = Math.max(3.5, 4.3 * u);
 
-    // 地面投影阴影（跳跃时缩小变淡，特写不画地面影）
     const groundShadow = opts.hideShadow ? "" :
       `<ellipse cx="${cx.toFixed(1)}" cy="${(baseY + 1).toFixed(1)}" rx="${(17 * u * shadowScale).toFixed(1)}" ry="${(3.8 * u * shadowScale).toFixed(1)}" fill="rgba(20,38,58,${(0.16 * shadowScale).toFixed(2)})"/>`;
 
-    // 头发后层（随跳跃/奔跑飘动）
     const hx = headCenter[0], hy = headCenter[1];
     const flow = spec.hairFlow ? 11 * u * mirror : 0;
     let backHair = "";
@@ -518,7 +943,6 @@
     } else if (hair === "short") {
       backHair = `<ellipse cx="${hx.toFixed(1)}" cy="${(hy - headRy * 0.1).toFixed(1)}" rx="${(headRx * 1.16).toFixed(1)}" ry="${(headRy * 1.12).toFixed(1)}" fill="${col}"/>`;
     } else {
-      // 自然长发 / 束发（柔和层次，不再是实心绿色柱子）
       backHair = `
         <path d="M${(hx - headRx * 1.12).toFixed(1)} ${(hy - headRy * 0.35).toFixed(1)}
                  C${(hx - headRx * 1.35 - flow * 0.3).toFixed(1)} ${(hy + 14 * u).toFixed(1)},
@@ -531,7 +955,6 @@
               fill="${col}" opacity="0.88" stroke="${dark}" stroke-width="1"/>`;
     }
 
-    // 躯干与服装轮廓（肩→收腰→下摆，含身体朝向中轴虚线）
     const pShL = P(shL[0] + torsoTilt * 0.5, shL[1]);
     const pShR = P(shR[0] + torsoTilt * 0.5, shR[1]);
     const pWaL = P(-6.6 + torsoTilt * 0.2, waistY);
@@ -563,7 +986,6 @@
             stroke="${dark}" stroke-width="1.1" stroke-dasharray="3 3" opacity="0.45"/>
     `;
 
-    // 头部、表情、刘海与帽子
     const tiltDeg = (spec.headTilt || 0) * mirror;
     const lookDx = spec.lookSide === "right" ? headRx * 0.16 * mirror : 0;
     let faceSvg = "";
@@ -581,19 +1003,19 @@
           <path d="M${(hx - eyeGap - eyeR).toFixed(1)} ${eyeY.toFixed(1)} q${eyeR.toFixed(1)} ${(eyeR * 0.8).toFixed(1)} ${(eyeR * 2).toFixed(1)} 0" fill="none" stroke="#2c3e50" stroke-width="1.4" stroke-linecap="round"/>
           <path d="M${(hx + eyeGap - eyeR).toFixed(1)} ${eyeY.toFixed(1)} q${eyeR.toFixed(1)} ${(eyeR * 0.8).toFixed(1)} ${(eyeR * 2).toFixed(1)} 0" fill="none" stroke="#2c3e50" stroke-width="1.4" stroke-linecap="round"/>`;
       } else {
-        const browAng = mood === "determined" ? 1.4 : (mood === "smile" ? -0.9 : 0);
+        const browAng = mood === "determined" ? 1.5 : (mood === "smile" ? -0.9 : 0);
         eyes = `
-          <line x1="${(hx - eyeGap - eyeR * 1.1).toFixed(1)}" y1="${(browY - browAng).toFixed(1)}" x2="${(hx - eyeGap + eyeR * 1.1).toFixed(1)}" y2="${(browY + browAng).toFixed(1)}" stroke="${dark}" stroke-width="1.3" stroke-linecap="round"/>
-          <line x1="${(hx + eyeGap - eyeR * 1.1).toFixed(1)}" y1="${(browY + browAng).toFixed(1)}" x2="${(hx + eyeGap + eyeR * 1.1).toFixed(1)}" y2="${(browY - browAng).toFixed(1)}" stroke="${dark}" stroke-width="1.3" stroke-linecap="round"/>
-          <ellipse cx="${(hx - eyeGap + lookDx).toFixed(1)}" cy="${eyeY.toFixed(1)}" rx="${(eyeR * 0.95).toFixed(1)}" ry="${(eyeR * 1.15).toFixed(1)}" fill="#1f2d3d"/>
-          <ellipse cx="${(hx + eyeGap + lookDx).toFixed(1)}" cy="${eyeY.toFixed(1)}" rx="${(eyeR * 0.95).toFixed(1)}" ry="${(eyeR * 1.15).toFixed(1)}" fill="#1f2d3d"/>
-          <circle cx="${(hx - eyeGap + lookDx - eyeR * 0.25).toFixed(1)}" cy="${(eyeY - eyeR * 0.35).toFixed(1)}" r="${Math.max(0.7, eyeR * 0.36).toFixed(1)}" fill="#ffffff"/>
-          <circle cx="${(hx + eyeGap + lookDx - eyeR * 0.25).toFixed(1)}" cy="${(eyeY - eyeR * 0.35).toFixed(1)}" r="${Math.max(0.7, eyeR * 0.36).toFixed(1)}" fill="#ffffff"/>`;
+          <line x1="${(hx - eyeGap - eyeR * 1.1).toFixed(1)}" y1="${(browY - browAng).toFixed(1)}" x2="${(hx - eyeGap + eyeR * 1.1).toFixed(1)}" y2="${(browY + browAng).toFixed(1)}" stroke="${dark}" stroke-width="1.35" stroke-linecap="round"/>
+          <line x1="${(hx + eyeGap - eyeR * 1.1).toFixed(1)}" y1="${(browY + browAng).toFixed(1)}" x2="${(hx + eyeGap + eyeR * 1.1).toFixed(1)}" y2="${(browY - browAng).toFixed(1)}" stroke="${dark}" stroke-width="1.35" stroke-linecap="round"/>
+          <ellipse cx="${(hx - eyeGap + lookDx).toFixed(1)}" cy="${eyeY.toFixed(1)}" rx="${(eyeR * 0.95).toFixed(1)}" ry="${(eyeR * (mood === "determined" ? 0.92 : 1.15)).toFixed(1)}" fill="#1f2d3d"/>
+          <ellipse cx="${(hx + eyeGap + lookDx).toFixed(1)}" cy="${eyeY.toFixed(1)}" rx="${(eyeR * 0.95).toFixed(1)}" ry="${(eyeR * (mood === "determined" ? 0.92 : 1.15)).toFixed(1)}" fill="#1f2d3d"/>
+          <circle cx="${(hx - eyeGap + lookDx - eyeR * 0.25).toFixed(1)}" cy="${(eyeY - eyeR * 0.28).toFixed(1)}" r="${Math.max(0.7, eyeR * 0.34).toFixed(1)}" fill="#ffffff"/>
+          <circle cx="${(hx + eyeGap + lookDx - eyeR * 0.25).toFixed(1)}" cy="${(eyeY - eyeR * 0.28).toFixed(1)}" r="${Math.max(0.7, eyeR * 0.34).toFixed(1)}" fill="#ffffff"/>`;
       }
       const mouth = mood === "smile"
         ? `<path d="M${(hx - headRx * 0.24).toFixed(1)} ${mouthY.toFixed(1)} q${(headRx * 0.24).toFixed(1)} ${(headRy * 0.22).toFixed(1)} ${(headRx * 0.48).toFixed(1)} 0" fill="none" stroke="#c86b6b" stroke-width="1.4" stroke-linecap="round"/>`
         : mood === "determined"
-        ? `<line x1="${(hx - headRx * 0.2).toFixed(1)}" y1="${mouthY.toFixed(1)}" x2="${(hx + headRx * 0.22).toFixed(1)}" y2="${(mouthY - 0.5).toFixed(1)}" stroke="#9e5a5a" stroke-width="1.35" stroke-linecap="round"/>`
+        ? `<line x1="${(hx - headRx * 0.2).toFixed(1)}" y1="${mouthY.toFixed(1)}" x2="${(hx + headRx * 0.22).toFixed(1)}" y2="${(mouthY - 0.6).toFixed(1)}" stroke="#9e5a5a" stroke-width="1.35" stroke-linecap="round"/>`
         : `<path d="M${(hx - headRx * 0.16).toFixed(1)} ${mouthY.toFixed(1)} q${(headRx * 0.16).toFixed(1)} ${(headRy * 0.12).toFixed(1)} ${(headRx * 0.32).toFixed(1)} 0" fill="none" stroke="#b56c6c" stroke-width="1.25" stroke-linecap="round"/>`;
       const blush = mood === "smile"
         ? `<ellipse cx="${(hx - headRx * 0.56).toFixed(1)}" cy="${(eyeY + headRy * 0.22).toFixed(1)}" rx="${(headRx * 0.18).toFixed(1)}" ry="${(headRy * 0.09).toFixed(1)}" fill="#f39c9c" opacity="0.45"/>
@@ -602,7 +1024,6 @@
       faceSvg = blush + eyes + mouth;
     }
 
-    // 精致刘海（不再遮半张脸）
     const bangsSvg = backView
       ? `<ellipse cx="${hx.toFixed(1)}" cy="${hy.toFixed(1)}" rx="${(headRx * 1.06).toFixed(1)}" ry="${(headRy * 1.04).toFixed(1)}" fill="${col}" stroke="${dark}" stroke-width="1.1"/>`
       : `<path d="M${(hx - headRx * 1.04).toFixed(1)} ${(hy - headRy * 0.12).toFixed(1)}
@@ -615,7 +1036,6 @@
                  L${(hx - headRx * 0.94).toFixed(1)} ${(hy - headRy * 0.14).toFixed(1)} Z"
                fill="${col}" stroke="${dark}" stroke-width="1"/>`;
 
-    // 帽子（遮阳帽 / 贝雷帽等）
     let hatSvg = "";
     if (spec.hat === "sunhat") {
       hatSvg = `
@@ -658,12 +1078,11 @@
       propSvg = drawHeldProp(heldProp.type, hp[0], hp[1], ang, u, col);
     }
 
-    // 分层绘制：阴影 → 后发（位于躯干之后！） → 双腿 → 颈/躯干 → 头部与前发/帽子 → 手臂 → 手持道具
-    const handOverHead = pose === "hat_tip" || pose === "chin_rest" || pose === "v_sign";
+    const handOverHead = pose === "hat_tip" || pose === "chin_rest" || pose === "v_sign" || pose === "guard";
     const legsSvg = drawLimb(pLegL[0], pLegL[1], pLegL[2], wUpperLeg, wLowerLeg, light, dark, "footL")
       + drawLimb(pLegR[0], pLegR[1], pLegR[2], wUpperLeg, wLowerLeg, light, dark, "footR");
-    const armLSvg = drawLimb(pArmL[0], pArmL[1], pArmL[2], wUpperArm, wLowerArm, "#ffe6cb", dark, "hand");
-    const armRSvg = drawLimb(pArmR[0], pArmR[1], pArmR[2], wUpperArm, wLowerArm, "#ffe6cb", dark, "hand");
+    const armLSvg = drawLimb(pArmL[0], pArmL[1], pArmL[2], wUpperArm, wLowerArm, "#ffe6cb", dark, handEndL);
+    const armRSvg = drawLimb(pArmR[0], pArmR[1], pArmR[2], wUpperArm, wLowerArm, "#ffe6cb", dark, handEndR);
 
     return `${groundShadow}
       <g transform="translate(0 ${dy.toFixed(1)})">
@@ -672,12 +1091,11 @@
         ${legsSvg}
         ${neckSvg}
         ${torsoSvg}
-        ${handOverHead ? headGroup + armRSvg + armLSvg : armLSvg + headGroup + armRSvg}
+        ${handOverHead ? headGroup + armLSvg + armRSvg : armLSvg + headGroup + armRSvg}
         ${propSvg}
       </g>`;
   }
 
-  /* ---------- 兼容旧接口（复合示意图等直接调用） ---------- */
   function figureSVG(cx, base, h, hair, pose, color, showHalo) {
     const idx = Math.max(0, CHAR_COLORS.indexOf(color));
     return drawMannequin(cx, base, h, {
@@ -687,7 +1105,6 @@
     });
   }
 
-  /* ---------- 场景道具（折叠椅、沙滩球、书桌、跳箱、信号灯、虚化光斑） ---------- */
   function drawFoldingChair(cx, baseY, h) {
     const u = h / 100;
     const ox = cx + 4 * u;
@@ -720,19 +1137,19 @@
       ? plan.characters : [];
     const showHalo = shouldShowHalo(plan);
     const spec = resolvePoseSpec(shot, plan);
+    const aspect = shot.aspect || "3:4";
     const night = ["signal", "run", "sleep", "backtoback"].includes(rawPose)
-      || /夜景|暗调|赛博|夜班|霓虹/.test(`${shot.title || ""} ${shot.composition || ""} ${shot.lighting || ""}`);
+      || /夜景|暗调|赛博|夜班|霓虹|半明半暗/.test(`${shot.title || ""} ${shot.composition || ""} ${shot.lighting || ""}`);
     const bgTop = night ? "#14243a" : "#edf5fc";
     const bgBot = night ? "#1f3554" : "#f7fafd";
     const ground = night ? "#223755" : "#dce9dc";
     const labelColor = night ? "#e4f0ff" : "#1f3448";
     const gradId = "sb_bg_" + Math.random().toString(36).slice(2, 7);
 
-    // 根据景别自动调整人物缩放、基线与背景氛围
     const size = shot.shot_size || "";
     const isPortraitClose = size === "特写" || size === "近景";
     let hgt = 160, baseY = 218, floorY = 214;
-    if (size === "特写") { hgt = 315; baseY = 390; floorY = 999; }
+    if (size === "特写") { hgt = 310; baseY = 385; floorY = 999; }
     else if (size === "近景") { hgt = 250; baseY = 320; floorY = 999; }
     else if (size === "半身") { hgt = 205; baseY = 282; floorY = 218; }
     else if (size === "中景") {
@@ -742,9 +1159,12 @@
     else if (size === "全景") { hgt = 136; baseY = 214; floorY = 210; }
     else if (size === "全身") { hgt = spec.pose === "jump" ? 148 : 160; baseY = 218; floorY = 214; }
     else if (spec.pose === "jump") { hgt = 148; baseY = 218; floorY = 214; }
-    if (spec.lowAngle && !isPortraitClose) { floorY += 8; baseY += 2; }
+    if (spec.lowAngle && !isPortraitClose) { floorY += 6; baseY += 2; }
+    if (spec.pose === "fist_closeup") { baseY = 350; hgt = 278; } // 为前景拳头留出下三分之一空间
 
-    // 柔焦虚化光斑（特写/近景/大光圈）
+    const sceneItems = resolveSceneProps(shot, plan, isPortraitClose);
+
+    // 柔焦虚化光斑
     let bgDeco = "";
     if (spec.hasBokeh) {
       const bc = night ? "#5ea8ff" : "#9dc7e8";
@@ -755,24 +1175,35 @@
         <circle cx="88" cy="186" r="18" fill="#ffd97d" opacity="0.16"/>`;
     }
 
-    // 仰拍/俯拍机位提示线
     let angleHint = "";
     if (spec.lowAngle) {
-      angleHint = `<g opacity="0.65"><path d="M22 204 L22 184 M17 190 L22 184 L27 190" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">仰拍</text></g>`;
+      angleHint = `<g opacity="0.72"><path d="M22 204 L22 184 M17 190 L22 184 L27 190" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">仰拍</text></g>`;
     } else if (spec.highAngle) {
-      angleHint = `<g opacity="0.65"><path d="M22 184 L22 204 M17 198 L22 204 L27 198" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">俯拍</text></g>`;
+      angleHint = `<g opacity="0.72"><path d="M22 184 L22 204 M17 198 L22 204 L27 198" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">俯拍</text></g>`;
     }
 
-    // 决定渲染 1 人 / 2 人 / 3 人，完全按当前方案角色动态命名
     const isSingle = rawPose === "single" || chars.length <= 1
       || (!["backtoback", "duo", "stretch"].includes(rawPose) && !/双人|两人|并肩|对视|背靠背/.test(`${shot.title || ""} ${shot.pose || ""}`));
 
     let propsBack = "";
+    let propsMid = "";
     let propsFront = "";
     let figs = "";
     let bottomLabel = "";
 
-    const centerX = Math.max(132, Math.min(268, 200 + spec.xOffset));
+    const minX = aspect === "16:9" ? 96 : 136;
+    const maxX = aspect === "16:9" ? 304 : 264;
+    let centerX = Math.max(minX, Math.min(maxX, 200 + spec.xOffset));
+    if (spec.pose === "lean_bike" && spec.xOffset === 0) centerX = aspect === "16:9" ? 156 : 162;
+
+    // 渲染所有自动识别 / AI 生成 / 方案道具关联的场景图例
+    const propCtx = { floorY: Math.min(218, floorY), aspect, night, spec, centerX, customSlot: { L: 0, R: 0 } };
+    sceneItems.forEach(item => {
+      const rendered = renderScenePropItem(item, propCtx);
+      if (rendered.layer === "front") propsFront += rendered.svg;
+      else if (rendered.layer === "mid") propsMid += rendered.svg;
+      else propsBack += rendered.svg;
+    });
 
     if (spec.pose === "vault") {
       propsBack += `<rect x="132" y="166" width="136" height="48" rx="5" fill="#c96f4a" stroke="#7d3e24" stroke-width="1.4"/><rect x="132" y="166" width="136" height="11" rx="3" fill="#e5956a"/>`;
@@ -784,7 +1215,8 @@
       propsBack += `<rect x="196" y="58" width="8" height="158" fill="#445"/><rect x="182" y="32" width="36" height="58" rx="8" fill="#1e2a38"/><circle cx="200" cy="48" r="8.5" fill="#e74c3c"/><circle cx="200" cy="72" r="8.5" fill="#2ecc71"/>`;
     }
     if (spec.pose === "walkaway" && !isPortraitClose) {
-      propsBack += `<path d="M56 246 L184 152 M344 246 L216 152" stroke="#9db4c8" stroke-width="3.2" opacity=".75"/>`;
+      const vpX = sceneItems.some(x => x.kind === "motorcycle" && x.pos.includes("right")) ? 275 : 200;
+      propsBack += `<path d="M40 246 L${vpX - 18} 154 M360 246 L${vpX + 18} 154" stroke="#9db4c8" stroke-width="2.8" opacity=".62"/>`;
     }
     if (spec.pose === "run") {
       propsBack += `<path d="M18 68 H382 M18 96 H382" stroke="#e8a13a" stroke-width="2" stroke-dasharray="22 14" opacity=".45"/>`;
@@ -798,6 +1230,10 @@
       figs += drawMannequin(centerX, baseY, hgt, {
         colorIdx: 0, hair: "long", spec, showHalo, hideShadow: isPortraitClose,
       });
+      if (spec.pose === "fist_closeup") {
+        const fx = /右下/.test(shot.composition || "") ? 248 : 158;
+        propsFront += drawForegroundFist(fx, 188, 1.05, CHAR_DARK[0]);
+      }
       bottomLabel = compactName(name, 22);
     } else if (chars.length >= 3 && spec.pose !== "backtoback") {
       const xs = [126, 200, 274];
@@ -827,13 +1263,6 @@
       bottomLabel = `${n1}（左） · ${n2}（右）`;
     }
 
-    if (spec.hasBeachBall && !isPortraitClose) {
-      const bx = /左下/.test(shot.composition || "") ? 132 : 268;
-      propsFront += drawBeachBall(bx, Math.min(208, floorY - 2), 14);
-    }
-
-    // 画幅裁剪参考框（取景器 HUD）
-    const aspect = shot.aspect || "3:4";
     let cropRect = "";
     const cropCol = night ? "#9fd8a8" : "#1f3b5c";
     if (aspect === "3:4") cropRect = `<rect x="106" y="8" width="188" height="234" fill="none" stroke="${cropCol}" stroke-width="1.5" stroke-dasharray="6 4" opacity=".62"/>`;
@@ -862,6 +1291,7 @@
         <line x1="0" y1="${(H * i / 3).toFixed(1)}" x2="${W}" y2="${(H * i / 3).toFixed(1)}" stroke="#ffffff" stroke-width="1" opacity="${night ? ".22" : ".62"}" stroke-dasharray="5 5"/>`).join("")}
       ${angleHint}
       ${propsBack}
+      ${propsMid}
       ${figs}
       ${propsFront}
       ${cropRect}
@@ -1102,7 +1532,6 @@
           <text x="${x}" y="${y + 32}" text-anchor="middle" font-size="11.5" fill="${textCol}">${esc(it.label)}</text>
         </g>`;
       }
-      // Lights: softbox / flash / rgb
       const coneLen = it.kind === "rgb" ? 115 : 105;
       const spread = it.kind === "softbox" ? 42 : it.kind === "rgb" ? 36 : 26;
       const bodyShape = it.kind === "softbox"
@@ -1136,7 +1565,6 @@
     </svg>`;
   }
 
-  /* ---------- 单人分饰 / 双造型合成示意图（双行安全截断，杜绝文字重叠） ---------- */
   function compositeSVG(plan) {
     const chars = (plan && plan.characters) || [];
     const n1Full = chars[0] || "角色 A";

@@ -836,6 +836,7 @@ def build_prompt(form):
                 "guide": "现场可直接对模特说的引导词",
                 "duration_min": 10,
                 "pose_type": "|".join(POSE_TYPES) + " 之一",
+                "scene_props": [{"name": "本镜入画的场景/氛围道具(如 机车/烟雾/光束/折叠椅/道具名)", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
             }],
         }],
         "props": [{"name": "道具名", "category": "必备或加分", "style": "所属风格名（与对应套系风格一致，跨套共用填 通用）"}],
@@ -873,6 +874,8 @@ def build_prompt(form):
         "7. pose_type 只能从给定枚举里选最接近的一个；lighting_type 同理："
         "还原柔光=restore，明亮甜美=sweet，暗调彩光夜景=night，伦勃朗暗调=rembrandt，"
         "蝴蝶光人像=butterfly，外景自然光=outdoor，其他=generic。",
+        "8. 每张分镜如果用到道具清单或布景中的视觉道具（如机车、汽车、座椅、烟雾、光束、霓虹、行李箱、乐器、头盔或特色道具），"
+        "请在该分镜的 scene_props 数组里写明名称与画面位置 pos（left/right/bg_right/fg_left 等），系统会自动补充分镜示意图的图例道具。",
         "",
         "【输出格式】只返回一个 JSON 对象，不要 markdown 代码块，不要任何解释文字。"
         "字段结构如下（值是字段说明，替换成实际内容）：",
@@ -895,6 +898,7 @@ def build_expand_shots_prompt(plan, set_row, existing_shots, count=4, extra=""):
             "guide": "现场引导词",
             "duration_min": 10,
             "pose_type": "|".join(POSE_TYPES) + " 之一",
+            "scene_props": [{"name": "本镜入画道具名", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
         }]
     }
     existing_titles = [s["title"] for s in existing_shots]
@@ -939,6 +943,7 @@ def build_add_set_prompt(plan, req):
             "guide": "现场可直接对模特说的引导词",
             "duration_min": 10,
             "pose_type": "|".join(POSE_TYPES) + " 之一",
+            "scene_props": [{"name": "本镜入画道具名", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
         }],
         "props": [{"name": "仅本套新增的道具名", "category": "必备或加分"}],
     }
@@ -1252,6 +1257,35 @@ def extract_json(text, finish_reason="", usage=None):
                   502, "bad_json")
 
 
+def clean_scene_props(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = [x.strip() for x in re.split(r"[,，、\n]", raw) if x.strip()]
+    if not isinstance(raw, list):
+        return []
+    valid_pos = {"left", "right", "center", "bg_right", "bg_left", "bg_top", "fg_left", "fg_right"}
+    out = []
+    seen = set()
+    for it in raw[:5]:
+        if isinstance(it, str):
+            name, pos = _clean_str(it, 30), ""
+        elif isinstance(it, dict):
+            name = _clean_str(it.get("name"), 30)
+            pos = _clean_str(it.get("pos"), 16)
+        else:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        item = {"name": name}
+        if pos in valid_pos:
+            item["pos"] = pos
+        out.append(item)
+    return out
+
+
 def clean_generated_shots(raw_shots, default_pose="duo", limit=8):
     shots = []
     if not isinstance(raw_shots, list):
@@ -1283,6 +1317,7 @@ def clean_generated_shots(raw_shots, default_pose="duo", limit=8):
             "guide": _clean_str(sh.get("guide"), 500),
             "duration_min": _clean_int(sh.get("duration_min"), 10, 1, 180),
             "pose_type": pose_type,
+            "scene_props": clean_scene_props(sh.get("scene_props")),
         })
     return shots
 

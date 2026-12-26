@@ -746,7 +746,7 @@ function renderDetail() {
       set_id: sh.set_id, title: sh.title + "（副本）", focal: sh.focal, camera: sh.camera,
       composition: sh.composition, pose: sh.pose, guide: sh.guide, pose_type: sh.pose_type,
       shot_size: sh.shot_size, aspect: sh.aspect, camera_params: sh.camera_params,
-      duration_min: sh.duration_min, ref_image: sh.ref_image,
+      duration_min: sh.duration_min, ref_image: sh.ref_image, scene_props: sh.scene_props || [],
     });
     toast("分镜已复制");
     reload();
@@ -1396,6 +1396,19 @@ function shotForm(sh, setId) {
     ${field("🎤 现场引导词（对 Coser 说的话）", "s_guide", sh?.guide, 1)}
     <label for="s_pose_type">脚本图姿势模板</label>
     <select id="s_pose_type">${POSE_OPTS.map(([v, t]) => `<option value="${v}" ${defaultPose === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+    ${(() => {
+      const spList = Array.isArray(sh?.scene_props) ? sh.scene_props : [];
+      const posZh = { left: "左", right: "右", center: "中", bg_right: "后右", bg_left: "后左", bg_top: "背景", fg_left: "前景左", fg_right: "前景右" };
+      const spText = spList.map(it => {
+        const n = typeof it === "string" ? it : (it && it.name);
+        const p = it && it.pos && posZh[it.pos] ? `@${posZh[it.pos]}` : "";
+        return n ? (n + p) : "";
+      }).filter(Boolean).join("，");
+      const planPropChips = ((curPlan && curPlan.props) || []).slice(0, 12).map(pr => pr.name.split(/[（(【\[/×x+＋]/)[0].trim()).filter((v, i, a) => v && a.indexOf(v) === i);
+      return `<label for="s_sprops">📦 分镜图例道具（留空也会自动按文案与道具清单绘制，支持「道具名@位置」）</label>
+        <input id="s_sprops" value="${esc(spText)}" placeholder="如：机车@右，烟雾@背景，古筝@前景右">
+        ${planPropChips.length ? `<div class="row" style="margin-top:6px;gap:5px"><span class="muted" style="font-size:12px">点选加入本镜：</span>${planPropChips.map(n => `<button type="button" class="sm chip" data-pick-sprop="${esc(n)}">＋ ${esc(n)}</button>`).join("")}</div>` : ""}`;
+    })()}
     <label>🖼 参考图 / 情绪板（可选：上传本地图片自动压缩，或粘贴图片链接）</label>
     <div class="row">
       <input id="s_ref" value="${esc(sh?.ref_image || "")}" placeholder="/uploads/... 或 https://..." style="flex:1">
@@ -1409,6 +1422,14 @@ function shotForm(sh, setId) {
       <button data-close-modal type="button">取消</button>
     </div>
   `);
+
+  $$("[data-pick-sprop]").forEach(b => b.addEventListener("click", () => {
+    const inp = $("#s_sprops");
+    const name = b.dataset.pickSprop;
+    const cur = inp.value.trim();
+    if (!cur) inp.value = name;
+    else if (!cur.includes(name)) inp.value = cur + "，" + name;
+  }));
 
   $("#s_uploadBtn").addEventListener("click", () => $("#s_file").click());
   $("#s_file").addEventListener("change", async e => {
@@ -1433,13 +1454,24 @@ function shotForm(sh, setId) {
 
   $("#fsave").addEventListener("click", async () => {
     const sidVal = $("#s_set").value;
+    const posMap = { "左": "left", "右": "right", "中": "center", "后右": "bg_right", "后左": "bg_left", "背景": "bg_top", "前景左": "fg_left", "前景右": "fg_right" };
+    const sceneProps = ($("#s_sprops") ? $("#s_sprops").value : "").split(/[,，、\n]/).map(tok => {
+      const s = tok.trim();
+      if (!s) return null;
+      const [n, pRaw] = s.split("@");
+      const name = (n || "").trim();
+      if (!name) return null;
+      const pKey = (pRaw || "").trim();
+      const pos = posMap[pKey] || (/^(left|right|center|bg_right|bg_left|bg_top|fg_left|fg_right)$/.test(pKey) ? pKey : "");
+      return pos ? { name, pos } : { name };
+    }).filter(Boolean).slice(0, 5);
     const body = {
       title: $("#s_title").value, focal: $("#s_focal").value, camera: $("#s_camera").value,
       camera_params: $("#s_params").value, shot_size: $("#s_size").value,
       aspect: $("#s_aspect").value, duration_min: Number($("#s_min").value) || 10,
       composition: $("#s_composition").value, pose: $("#s_pose").value,
       guide: $("#s_guide").value, pose_type: $("#s_pose_type").value,
-      ref_image: $("#s_ref").value.trim(), set_id: sidVal ? +sidVal : null,
+      ref_image: $("#s_ref").value.trim(), scene_props: sceneProps, set_id: sidVal ? +sidVal : null,
     };
     try {
       if (sh) await api("PUT", "/api/shots/" + sh.id, body);
