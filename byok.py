@@ -19,8 +19,9 @@ import urllib.request
 from pathlib import Path
 
 POSE_TYPES = [
-    "stand", "reach", "desk", "walkaway", "vault", "jump", "stretch",
-    "sit", "cheer", "signal", "run", "sleep", "backtoback", "single", "duo",
+    "stand", "reach", "desk", "walkaway", "walk_toward", "vault", "jump", "stretch",
+    "sit", "sit_bed", "lie_bed", "touch_curtain", "cheer", "signal", "run", "sleep",
+    "backtoback", "single", "duo",
 ]
 LIGHTING_TYPES = ["restore", "sweet", "night", "rembrandt", "butterfly", "outdoor", "generic"]
 SHOT_SIZES = ["全景", "全身", "中景", "半身", "近景", "特写"]
@@ -953,7 +954,7 @@ def build_prompt(form):
                 "guide": "现场可直接对模特说的引导词",
                 "duration_min": 10,
                 "pose_type": "|".join(POSE_TYPES) + " 之一",
-                "scene_props": [{"name": "本镜入画的场景/氛围道具(如 机车/烟雾/光束/折叠椅/道具名)", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
+                "scene_props": [{"name": "本镜入画的场景/家具/氛围道具(如 床/地毯/窗帘/台灯/门框/机车/烟雾/道具名)", "en": "english noun e.g. bed/table lamp/curtain/rug/motorcycle", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right", "svg": "可选：仅当该道具很冷门或为原创动漫物品时，在0..64坐标系用2-5条极简<path>/<rect>/<circle>画矢量轮廓"}],
             }],
         }],
     }
@@ -992,8 +993,9 @@ def build_prompt(form):
         "7. pose_type 只能从给定枚举里选最接近的一个；lighting_type 同理："
         "还原柔光=restore，明亮甜美=sweet，暗调彩光夜景=night，伦勃朗暗调=rembrandt，"
         "蝴蝶光人像=butterfly，外景自然光=outdoor，其他=generic。",
-        "8. 每张分镜如果用到道具清单或布景中的视觉道具（如机车、汽车、座椅、烟雾、光束、霓虹、行李箱、乐器、头盔或特色道具），"
-        "请在该分镜的 scene_props 数组里写明名称与画面位置 pos（left/right/bg_right/fg_left 等），系统会自动补充分镜示意图的图例道具。",
+        "8. 每张分镜只要画面涉及任何家具、建筑结构、氛围元素或道具（如床、地毯、窗帘、窗户、台灯、门框、沙发、书桌、机车、烟雾、光束、霓虹、乐器或特色道具），"
+        "请务必在该分镜的 scene_props 数组里写明中文 name、精准英文名词 en 与位置 pos（left/right/bg_right/fg_left 等），"
+        "系统内置 30+ 透视场景矢量与 450+ 开源矢量素材库会自动精准绘制；若为极冷门/原创动漫专属道具，可额外附带 2-5 条 0..64 坐标的极简安全 svg 矢量图元（仅用 path/rect/circle/ellipse/polygon/line）。",
         "9. ref_gallery 请给 3–4 张建议摄影师收集的角色例图参考位（覆盖 官方人设图、小红书、B站、抖音 等平台），"
         "每条写清 title、摄影师观察要点 note 与精准搜索词 search_kw（不要编造图片 URL）。",
         "",
@@ -1018,7 +1020,7 @@ def build_expand_shots_prompt(plan, set_row, existing_shots, count=4, extra=""):
             "guide": "现场引导词",
             "duration_min": 10,
             "pose_type": "|".join(POSE_TYPES) + " 之一",
-            "scene_props": [{"name": "本镜入画道具名", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
+            "scene_props": [{"name": "本镜入画道具名", "en": "english noun", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
         }]
     }
     existing_titles = [s["title"] for s in existing_shots]
@@ -1063,7 +1065,7 @@ def build_add_set_prompt(plan, req):
             "guide": "现场可直接对模特说的引导词",
             "duration_min": 10,
             "pose_type": "|".join(POSE_TYPES) + " 之一",
-            "scene_props": [{"name": "本镜入画道具名", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
+            "scene_props": [{"name": "本镜入画道具名", "en": "english noun", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
         }],
         "props": [{"name": "仅本套新增的道具名", "category": "必备或加分"}],
     }
@@ -1461,6 +1463,50 @@ def default_ref_gallery(work, characters):
     ]
 
 
+_SVG_ALLOWED_TAGS = {"path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "g"}
+_SVG_ALLOWED_ATTRS = {
+    "d", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r",
+    "x1", "y1", "x2", "y2", "points", "fill", "stroke", "stroke-width",
+    "stroke-linecap", "stroke-linejoin", "stroke-dasharray",
+    "opacity", "fill-opacity", "stroke-opacity", "transform",
+}
+
+
+def sanitize_prop_svg(raw):
+    """严格白名单清洗 AI 提供的 0..64 极简内联矢量图元，拦截任意脚本/外链/事件处理器。"""
+    s = str(raw or "").strip()
+    if not s or "<" not in s or len(s) > 1200:
+        return ""
+    low = s.lower()
+    if any(bad in low for bad in ("<script", "<foreignobject", "<iframe", "<image", "<use", "<style", "javascript:", "data:", "url(", "expression(", "href")):
+        return ""
+    s = re.sub(r"^\s*<svg\b[^>]*>|</svg>\s*$", "", s, flags=re.I).strip()
+    out_parts = []
+    for m in re.finditer(r"<(/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(/?)>", s):
+        closing, tag, attrs_raw, self_close = m.group(1), m.group(2).lower(), m.group(3), m.group(4)
+        if tag not in _SVG_ALLOWED_TAGS:
+            return ""
+        if closing:
+            out_parts.append(f"</{tag}>")
+            continue
+        clean_attrs = []
+        for am in re.finditer(r'([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', attrs_raw):
+            k = am.group(1).lower()
+            v = (am.group(2) if am.group(2) is not None else am.group(3)).strip()
+            if k not in _SVG_ALLOWED_ATTRS or k.startswith("on"):
+                continue
+            vlow = v.lower()
+            if any(bad in vlow for bad in ("javascript:", "url(", "expression(", "<", ">", '"')):
+                continue
+            if k == "transform" and not re.match(r"^[a-zA-Z0-9\s.,()+-]+$", v):
+                continue
+            clean_attrs.append(f'{k}="{v}"')
+        attr_str = (" " + " ".join(clean_attrs)) if clean_attrs else ""
+        out_parts.append(f"<{tag}{attr_str}{self_close}>")
+    result = "".join(out_parts).strip()
+    return result[:600] if len(out_parts) >= 1 and len(result) <= 600 else ""
+
+
 def clean_scene_props(raw):
     if isinstance(raw, str):
         try:
@@ -1472,12 +1518,17 @@ def clean_scene_props(raw):
     valid_pos = {"left", "right", "center", "bg_right", "bg_left", "bg_top", "fg_left", "fg_right"}
     out = []
     seen = set()
-    for it in raw[:5]:
+    for it in raw[:6]:
+        en = ""
+        svg = ""
         if isinstance(it, str):
             name, pos = _clean_str(it, 30), ""
         elif isinstance(it, dict):
             name = _clean_str(it.get("name"), 30)
             pos = _clean_str(it.get("pos"), 16)
+            en_raw = _clean_str(it.get("en"), 40)
+            en = re.sub(r"[^a-zA-Z0-9\s-]", "", en_raw).strip()
+            svg = sanitize_prop_svg(it.get("svg"))
         else:
             continue
         if not name or name in seen:
@@ -1486,6 +1537,10 @@ def clean_scene_props(raw):
         item = {"name": name}
         if pos in valid_pos:
             item["pos"] = pos
+        if en:
+            item["en"] = en
+        if svg:
+            item["svg"] = svg
         out.append(item)
     return out
 

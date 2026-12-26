@@ -47,6 +47,12 @@
     return /碧蓝档案|blue\s*archive|光环/i.test(text);
   }
 
+  /* ---------- 否定子句清洗（杜绝「不要跑」「别笑太甜」「眼睛别闭」误触发姿态/表情） ---------- */
+  function stripNegations(text) {
+    return String(text || "")
+      .replace(/(?:不要太|别太|不要|别|勿|不可|切忌|禁止|并非|不是|无需|不用|避免)[^，。；、！？!?\n」"”]{1,10}/g, " ");
+  }
+
   /* ---------- 手持道具 / 帽子 / 情绪识别 ---------- */
   function detectProp(text) {
     if (/水枪|狙击|步枪|手枪|举枪|瞄准|射击|端枪|拔枪|枪/.test(text)) return "watergun";
@@ -68,35 +74,91 @@
   }
 
   function detectMood(text) {
-    if (/闭眼|沉睡|打盹|睡/.test(text)) return "closed";
-    if (/坚定|锐利|冷酷|酷|别笑太甜|严肃|张力|战斗|战损|瞄准|不松懈|压迫|半眯|格挡|气场|压向镜头|挑衅|狠/.test(text)) return "determined";
-    if (/爽朗|大笑|开心|甜|笑|活泼|欢呼|比耶|俏皮/.test(text)) return "smile";
+    const clean = stripNegations(text);
+    if (/闭眼|闭目|沉睡|打盹|睡着/.test(clean)) return "closed";
+    if (/坚定|锐利|冷酷|酷|冷笑|危险感|严肃|张力|战斗|战损|瞄准|不松懈|压迫|半眯|格挡|气场|压向镜头|挑衅|狠|锁定镜头/.test(clean)) return "determined";
+    if (/爽朗|大笑|开心|甜美|微笑|笑|活泼|欢呼|比耶|俏皮/.test(clean)) return "smile";
     return "gentle";
   }
 
-  /* ---------- 场景图例道具库：自动从分镜文案 + AI scene_props + 方案道具清单识别并绘制 ---------- */
+  /* ---------- AI 安全内联矢量图元清洗（第 3 层无限素材兜底） ---------- */
+  const SAFE_SVG_TAGS = new Set(["path", "rect", "circle", "ellipse", "polygon", "polyline", "line", "g"]);
+  const SAFE_SVG_ATTRS = new Set([
+    "d", "x", "y", "width", "height", "rx", "ry", "cx", "cy", "r",
+    "x1", "y1", "x2", "y2", "points", "fill", "stroke", "stroke-width",
+    "stroke-linecap", "stroke-linejoin", "stroke-dasharray",
+    "opacity", "fill-opacity", "stroke-opacity", "transform",
+  ]);
+  function sanitizePropSvg(raw) {
+    const s = String(raw || "").trim();
+    if (!s || s.indexOf("<") < 0 || s.length > 1200) return "";
+    const low = s.toLowerCase();
+    if (/<script|<foreignobject|<iframe|<image|<use|<style|javascript:|data:|url\(|expression\(|href/.test(low)) return "";
+    const inner = s.replace(/^\s*<svg\b[^>]*>|<\/svg>\s*$/gi, "").trim();
+    const out = [];
+    const tagRe = /<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^<>]*?)(\/?)>/g;
+    let m;
+    while ((m = tagRe.exec(inner)) !== null) {
+      const closing = m[1], tag = m[2].toLowerCase(), attrsRaw = m[3], selfClose = m[4];
+      if (!SAFE_SVG_TAGS.has(tag)) return "";
+      if (closing) { out.push(`</${tag}>`); continue; }
+      const cleanAttrs = [];
+      const attrRe = /([a-zA-Z][a-zA-Z0-9-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let am;
+      while ((am = attrRe.exec(attrsRaw)) !== null) {
+        const k = am[1].toLowerCase();
+        const v = String(am[2] !== undefined ? am[2] : am[3]).trim();
+        if (!SAFE_SVG_ATTRS.has(k) || k.startsWith("on")) continue;
+        if (/javascript:|url\(|expression\(|[<>"]/i.test(v)) continue;
+        if (k === "transform" && !/^[a-zA-Z0-9\s.,()+-]+$/.test(v)) continue;
+        cleanAttrs.push(`${k}="${v}"`);
+      }
+      out.push(`<${tag}${cleanAttrs.length ? " " + cleanAttrs.join(" ") : ""}${selfClose}>`);
+    }
+    const res = out.join("").trim();
+    return (out.length >= 1 && res.length <= 650) ? res : "";
+  }
+
+  /* ---------- 场景图例道具库（第 1 层：30+ 透视建筑/家具/氛围矢量 + 第 2 层：450+ GitHub 开源矢量 + 第 3 层：AI 安全矢量） ---------- */
   const SCENE_PROP_RULES = [
+    { kind: "bed", label: "床", re: /双人床|单人床|卧室床|卧床|床沿|床边|床尾|床面|床头|躺床|坐床|床铺|大床|小床|床/, defaultPos: "left" },
+    { kind: "sofa", label: "沙发", re: /沙发|贵妃椅|懒人沙发/, defaultPos: "center" },
+    { kind: "rug", label: "地毯", re: /地毯|毛毯|绒毯|地垫/, defaultPos: "left" },
+    { kind: "curtain", label: "窗帘", re: /窗帘|纱帘|白纱帘|帘子|窗幔/, defaultPos: "fg_left" },
+    { kind: "doorframe", label: "门框", re: /门框|房门|推拉门|走廊门/, defaultPos: "fg_left" },
+    { kind: "window", label: "窗户", re: /窗户|百叶窗|落地窗|窗框|窗边|窗光|窗侧|靠窗|窗口/, defaultPos: "bg_right" },
+    { kind: "table_lamp", label: "台灯", re: /台灯|床头灯|小夜灯|书桌灯|暖光台灯/, defaultPos: "fg_right" },
+    { kind: "floor_lamp", label: "落地灯", re: /落地灯|立灯/, defaultPos: "left" },
+    { kind: "streetlamp", label: "路灯", re: /路灯|街灯|复古路灯/, defaultPos: "left" },
+    { kind: "nightstand", label: "床头柜", re: /床头柜|边柜/, defaultPos: "left" },
+    { kind: "bookshelf", label: "书架", re: /书架|书柜/, defaultPos: "bg_left" },
+    { kind: "bathtub", label: "浴缸", re: /浴缸|澡盆/, defaultPos: "center" },
+    { kind: "staircase", label: "楼梯", re: /楼梯|台阶|阶梯/, defaultPos: "bg_right" },
+    { kind: "desk_table", label: "书桌", re: /书桌|餐桌|咖啡桌|茶几|课桌|写字台/, defaultPos: "right" },
     { kind: "motorcycle", label: "机车", re: /机车|摩托|重机|哈雷|仿赛|街车|油箱|车侧|脚踏/, defaultPos: "right" },
     { kind: "car", label: "汽车", re: /汽车|跑车|轿车|引擎盖|车门/, defaultPos: "right" },
-    { kind: "lightbeam", label: "光束", re: /光束|逆光|丁达尔|光柱|射灯|蓝光|轮廓光/, defaultPos: "bg_right" },
+    { kind: "lightbeam", label: "光束", re: /光束|逆光|丁达尔|光柱|射灯|蓝光|轮廓光|窗光/, defaultPos: "bg_right" },
     { kind: "smoke", label: "烟雾", re: /烟雾|雾气|干冰|水雾|烟机/, defaultPos: "bg_right" },
-    { kind: "neon", label: "霓虹灯", re: /霓虹|灯牌|赛博灯|招牌/, defaultPos: "bg_left" },
+    { kind: "neon", label: "霓虹灯牌", re: /霓虹|灯牌|赛博灯|招牌/, defaultPos: "bg_left" },
     { kind: "backdrop", label: "背景布", re: /灰布|背景布|纱幔|白纱|幕布/, defaultPos: "bg_top" },
     { kind: "beachball", label: "沙滩球", re: /沙滩球|排球|篮球/, defaultPos: "fg_right" },
     { kind: "suitcase", label: "行李箱", re: /行李箱|皮箱|手提箱/, defaultPos: "fg_right" },
     { kind: "fence", label: "铁网/栏杆", re: /铁丝网|铁网|栏杆|围栏|护栏/, defaultPos: "bg_left" },
-    { kind: "window", label: "窗框", re: /窗户|百叶窗|落地窗|窗框/, defaultPos: "bg_right" },
-    { kind: "mirror", label: "全身镜", re: /镜子|全身镜|镜面/, defaultPos: "right" },
-    { kind: "arch", label: "门框/拱门", re: /拱门|门框|鸟居|走廊/, defaultPos: "bg_top" },
+    { kind: "mirror", label: "全身镜", re: /镜子|全身镜|镜面|梳妆镜/, defaultPos: "right" },
+    { kind: "arch", label: "拱门", re: /拱门|鸟居|走廊/, defaultPos: "bg_top" },
     { kind: "guitar", label: "吉他", re: /吉他|贝斯|电吉他/, defaultPos: "right" },
     { kind: "skateboard", label: "滑板", re: /滑板|长板/, defaultPos: "fg_left" },
     { kind: "helmet", label: "头盔", re: /头盔/, defaultPos: "fg_left" },
     { kind: "clock", label: "挂钟", re: /挂钟|时钟|表盘/, defaultPos: "bg_top" },
     { kind: "petals", label: "花瓣", re: /花瓣|樱花|落叶|飘雪|花海|花墙/, defaultPos: "bg_top" },
     { kind: "rain", label: "雨丝", re: /雨夜|下雨|细雨|雨滴/, defaultPos: "bg_top" },
-    { kind: "lamp", label: "路灯/台灯", re: /路灯|街灯|台灯|落地灯/, defaultPos: "left" },
-    { kind: "chair", label: "座椅", re: /折叠椅|椅子|座椅|长椅|沙发|王座/, defaultPos: "center" },
+    { kind: "chair", label: "座椅", re: /折叠椅|椅子|座椅|长椅|王座/, defaultPos: "center" },
   ];
+
+  const CLOSEUP_ALLOWED_KINDS = new Set([
+    "table_lamp", "curtain", "window", "doorframe", "smoke", "lightbeam",
+    "neon", "petals", "rain", "backdrop", "mirror", "bookshelf", "custom",
+  ]);
 
   function classifyPropKind(name) {
     const s = String(name || "");
@@ -108,81 +170,130 @@
 
   function inferPosFromText(keywordRe, compTxt, fallbackPos) {
     const txt = String(compTxt || "");
-    // 在关键词前后 22 字窗口中寻找方位词，避免被人物站位词误导
-    const m = txt.match(keywordRe);
-    let win = txt;
-    if (m && typeof m.index === "number") {
-      const s = Math.max(0, m.index - 8);
-      const e = Math.min(txt.length, m.index + m[0].length + 20);
-      win = txt.slice(s, e);
+    // 优先在包含关键词的单个分句内匹配方位词，避免跨逗号误读其他道具的左右方位
+    const clauses = txt.split(/[，,。；;\n]+/).filter(Boolean);
+    let win = clauses.find(c => keywordRe.test(c)) || "";
+    if (!win) {
+      const m = txt.match(keywordRe);
+      if (m && typeof m.index === "number") {
+        win = txt.slice(Math.max(0, m.index - 6), Math.min(txt.length, m.index + m[0].length + 12));
+      } else {
+        win = txt;
+      }
     }
-    const isDeep = /深处|远景|后景|背景|上方/.test(win);
-    const isFg = /前景|左下|右下|脚边|近景/.test(win);
-    if (/右/.test(win)) return isDeep ? "bg_right" : (isFg ? "fg_right" : "right");
-    if (/左/.test(win)) return isDeep ? "bg_left" : (isFg ? "fg_left" : "left");
-    if (isDeep) return "bg_top";
-    if (isFg) return "fg_right";
+    const isDeep = /深处|远景|后景|背景|后左|后右|上方/.test(win);
+    const isFg = /前景|左下|右下|脚边|近景|框架/.test(win);
+    const lIdx = win.indexOf("左");
+    const rIdx = win.indexOf("右");
+    if (lIdx >= 0 && (rIdx < 0 || lIdx < rIdx)) return isDeep ? "bg_left" : (isFg ? "fg_left" : "left");
+    if (rIdx >= 0) return isDeep ? "bg_right" : (isFg ? "fg_right" : "right");
+    if (isFg) return fallbackPos && fallbackPos.startsWith("fg_") ? fallbackPos : "fg_right";
+    if (isDeep) return fallbackPos && fallbackPos.startsWith("bg_") ? fallbackPos : "bg_top";
     return fallbackPos || "right";
   }
 
-  function resolveSceneProps(shot, plan, isPortraitClose) {
+  function resolveSceneProps(shot, plan, isPortraitClose, spec) {
     const out = [];
     const seen = new Set();
-    const text = `${shot.title || ""} ${shot.composition || ""} ${shot.pose || ""} ${shot.camera || ""} ${shot.guide || ""}`;
-    const compTxt = `${shot.composition || ""} ${shot.pose || ""}`;
+    // 场景道具扫描仅针对客观画面描写，避免引导词中的比喻/否定句误加道具
+    const sceneText = `${shot.title || ""} ${shot.composition || ""} ${shot.pose || ""} ${shot.camera || ""}`;
+    const compTxt = `${shot.composition || ""} ${shot.camera || ""} ${shot.pose || ""}`;
 
-    const pushProp = (kind, label, pos, scale) => {
+    const pushProp = (kind, label, pos, scale, extra = {}) => {
       const key = kind === "custom" ? `custom:${label}` : kind;
       if (seen.has(key)) return;
       seen.add(key);
-      out.push({ kind, label: compactName(label, 10), pos: pos || "right", scale: scale || 1 });
+      out.push({
+        kind,
+        label: compactName(label, 10),
+        rawLabel: String(label || "").trim(),
+        pos: pos || "right",
+        scale: scale || 1,
+        en: extra.en || "",
+        svg: extra.svg || "",
+        blur: /前景虚化|虚化|虚焦/.test(compTxt) && (String(pos || "").startsWith("fg_") || kind === "table_lamp" || kind === "curtain"),
+      });
     };
 
-    // 1) 优先读取分镜显式配置 / AI 生成的 scene_props
+    // 1) 优先读取分镜显式配置 / AI 生成的 scene_props（支持 en 英文关键词与 svg 内联矢量）
     let explicit = shot.scene_props;
     if (typeof explicit === "string") {
       try { explicit = JSON.parse(explicit); } catch (_) { explicit = []; }
     }
     if (Array.isArray(explicit)) {
-      explicit.slice(0, 5).forEach(it => {
+      explicit.slice(0, 6).forEach(it => {
         const name = typeof it === "string" ? it.trim() : String((it && it.name) || "").trim();
         if (!name) return;
         const kind = (it && it.icon && SCENE_PROP_RULES.some(r => r.kind === it.icon)) ? it.icon : classifyPropKind(name);
+        if (kind === "bed" && spec && (spec.pose === "sit_bed" || spec.pose === "lie_bed")) {
+          // 床由坐床/躺床姿态引擎精准对齐人体几何绘制
+          seen.add("bed");
+          return;
+        }
+        if (kind === "sofa" && spec && spec.pose === "sit_sofa") {
+          seen.add("sofa");
+          return;
+        }
+        if (kind === "chair" && spec && spec.pose === "sit_chair") {
+          seen.add("chair");
+          return;
+        }
         const rule = SCENE_PROP_RULES.find(r => r.kind === kind);
-        const pos = (it && it.pos) || inferPosFromText(rule ? rule.re : new RegExp(name.slice(0, 2).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), compTxt, rule ? rule.defaultPos : "right");
-        pushProp(kind, name, pos, (it && Number(it.scale)) || 1);
+        const safeRe = rule ? rule.re : new RegExp(name.slice(0, 3).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pos = (it && it.pos) || inferPosFromText(safeRe, compTxt, rule ? rule.defaultPos : "right");
+        pushProp(kind, name, pos, (it && Number(it.scale)) || 1, {
+          en: it && it.en ? String(it.en).trim() : "",
+          svg: it && it.svg ? sanitizePropSvg(it.svg) : "",
+        });
       });
     }
 
-    // 2) 自动扫描分镜文案匹配内置 20+ 场景/氛围道具图例
+    // 2) 自动扫描分镜文案匹配第 1 层 30+ 透视建筑/家具/氛围矢量
     for (const r of SCENE_PROP_RULES) {
-      if (r.kind === "chair") continue; // 座椅由坐姿逻辑精准对齐人物重心绘制
-      if (isPortraitClose && !["smoke", "lightbeam", "neon", "petals", "rain", "backdrop"].includes(r.kind)) continue;
-      if (r.re.test(text)) {
+      if (r.kind === "chair") continue;
+      if (r.kind === "bed" && spec && (spec.pose === "sit_bed" || spec.pose === "lie_bed")) continue;
+      if (r.kind === "sofa" && spec && spec.pose === "sit_sofa") continue;
+      if (r.kind === "desk_table" && spec && spec.hasDesk) continue;
+      if (isPortraitClose && !CLOSEUP_ALLOWED_KINDS.has(r.kind)) continue;
+      if (r.re.test(sceneText)) {
         const pos = inferPosFromText(r.re, compTxt, r.defaultPos);
         pushProp(r.kind, r.label, pos, 1);
       }
     }
 
-    // 3) 自动关联方案道具清单（plan.props）：只要某道具名在当前分镜中被提及，自动补入图例！
+    // 3) 自动关联方案道具清单（plan.props）：只要某道具名在当前分镜中被提及，自动补入图例
     const planProps = (plan && Array.isArray(plan.props)) ? plan.props : [];
     for (const pr of planProps) {
       const rawName = String(pr.name || "").trim();
       if (!rawName) continue;
       const core = rawName.split(/[（(【\[/×x+＋]/)[0].trim();
       if (core.length < 2) continue;
-      // 跳过服装/纯手持小物（手持武器已绑定在人偶手中）
-      if (/假发|美瞳|鞋|袜|胶带|别针|化妆|衣服|外套|发夹/.test(core)) continue;
-      if (text.includes(core)) {
+      if (/假发|美瞳|鞋|袜|胶带|别针|化妆|衣服|外套|睡衣|发夹|滤片|柔光箱|常亮|闪光灯/.test(core)) continue;
+      if (sceneText.includes(core)) {
         const kind = classifyPropKind(core);
-        if (kind === "chair") continue;
-        if (isPortraitClose && kind === "custom") continue;
+        if (kind === "chair" || (kind === "bed" && spec && (spec.pose === "sit_bed" || spec.pose === "lie_bed"))) continue;
+        if (isPortraitClose && !CLOSEUP_ALLOWED_KINDS.has(kind)) continue;
         const safeRe = new RegExp(core.slice(0, 4).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
         const pos = inferPosFromText(safeRe, compTxt, "fg_right");
         pushProp(kind, core, pos, 1);
       }
     }
-    return out.slice(0, 5);
+
+    // 4) 第 2 层开放词汇扫描：利用自托管 450+ GitHub 开源矢量素材库自动捕捉文中提及的任意物件（钢琴/黑猫/望远镜/红酒杯/折扇等）
+    if (global.PropIcons && typeof global.PropIcons.scanText === "function" && out.length < 6) {
+      const hits = global.PropIcons.scanText(sceneText, 10);
+      for (const h of hits) {
+        if (out.length >= 6) break;
+        const kind = classifyPropKind(h.word);
+        if (kind !== "custom") continue; // 已由第 1 层处理
+        if (isPortraitClose && !/前景|手持|桌面|近景|特写/.test(compTxt)) continue;
+        const safeRe = new RegExp(h.word.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+        const pos = inferPosFromText(safeRe, compTxt, "right");
+        pushProp("custom", h.word, pos, 1, { en: h.slug.replace(/^mdi-/, "") });
+      }
+    }
+
+    return out.slice(0, 6);
   }
 
   function resolvePoseSpec(shot, plan) {
@@ -193,35 +304,45 @@
     const cueTxt = shot.guide || shot.cue || "";
     const size = shot.shot_size || "";
     const aspect = shot.aspect || "3:4";
-    const text = `${title} ${poseTxt} ${compTxt} ${cueTxt}`;
+    const sceneText = `${title} ${poseTxt} ${compTxt} ${angleTxt}`;
+    const cleanCue = stripNegations(cueTxt);
+    const text = stripNegations(`${title} ${poseTxt} ${compTxt}`) + " " + cleanCue;
     const planText = plan ? `${plan.title || ""} ${plan.overview || ""} ${plan.notes || ""}` : "";
     const rawPose = shot.pose_type || "";
 
-    const prop = detectProp(text);
-    const hat = detectHat(text, planText);
-    const mood = detectMood(text);
-    const hasChair = /折叠椅|椅子|座椅|长椅|凳|沙发|坐/.test(text);
-    const hasDesk = rawPose === "desk" || rawPose === "sleep" || /趴桌|桌前|书桌|调度桌/.test(text);
+    const prop = detectProp(sceneText);
+    const hat = detectHat(sceneText, planText);
+    const mood = detectMood(`${title} ${poseTxt} ${cueTxt}`);
+    const hasBed = /双人床|单人床|卧室床|卧床|床沿|床边|床尾|床面|床头|躺床|坐床|床铺|大床|小床|床/.test(sceneText) || rawPose === "sit_bed" || rawPose === "lie_bed";
+    const hasSofa = /沙发|贵妃椅|懒人沙发/.test(sceneText);
+    const hasCurtain = /窗帘|纱帘|白纱帘|帘子/.test(sceneText) || rawPose === "touch_curtain";
+    const hasChair = !hasBed && !hasSofa && /折叠椅|椅子|座椅|长椅|凳|王座/.test(sceneText);
     const hasBokeh = size === "特写" || size === "近景"
       || /虚化|虚焦|85mm|135mm|大光圈|f\/1\.|f\/2\./i.test(`${compTxt} ${shot.focal || ""} ${shot.camera_params || ""} ${shot.exposure || ""}`);
     const lowAngle = /低角度|仰拍|低机位|贴地|略微仰角/.test(`${angleTxt} ${compTxt}`);
     const highAngle = /俯拍|高机位|高角度/.test(`${angleTxt} ${compTxt}`);
-    const hasBike = /机车|摩托|重机|油箱|车侧/.test(text);
+    const hasBike = /机车|摩托|重机|油箱|车侧/.test(sceneText);
 
-    // 构图水平偏移（按人物方位词解析，避免被“机车在右”等道具方位词带偏）
+    // 构图水平偏移（按人物方位词解析，避免被道具方位词带偏）
     let xOffset = 0;
-    const wideBoost = aspect === "16:9" ? 1.7 : 1.0;
-    const charLeft = /人物[^，。；]*左|靠在车侧偏左|头部[^，。；]*偏左|略偏左|稍偏左|左三分/.test(compTxt);
-    const charRight = /人物[^，。；]*右|头部[^，。；]*偏右|略偏右|稍偏右|右三分/.test(compTxt);
+    const wideBoost = aspect === "16:9" ? 1.65 : 1.0;
+    const charLeft = /人物[^，。；]*左|靠在车侧偏左|头部[^，。；]*偏左|面部[^，。；]*左|略偏左|稍偏左|左三分/.test(compTxt);
+    const charRight = /人物[^，。；]*右|头部[^，。；]*偏右|面部[^，。；]*右|略偏右|稍偏右|右三分/.test(compTxt);
     if (/略偏左|稍偏左/.test(compTxt)) xOffset = Math.round(-16 * wideBoost);
-    else if (charLeft) xOffset = Math.round(-36 * wideBoost);
+    else if (charLeft) xOffset = Math.round(-38 * wideBoost);
     else if (/略偏右|稍偏右/.test(compTxt)) xOffset = Math.round(16 * wideBoost);
-    else if (charRight) xOffset = Math.round(36 * wideBoost);
+    else if (charRight) xOffset = Math.round(38 * wideBoost);
 
     let pose = "stand_natural";
     let tag = "自然站姿";
 
-    if (/跳|跃|腾空|离地|浮空/.test(text) || rawPose === "jump") {
+    if (rawPose === "lie_bed" || /俯拍躺床|仰躺|躺床|躺在床|卧床|躺卧|平躺/.test(text) || (hasBed && /躺/.test(text))) {
+      pose = "lie_bed"; tag = "仰躺·床面";
+    } else if (rawPose === "sit_bed" || (hasBed && /坐|床沿|床边|撑床/.test(text))) {
+      pose = "sit_bed"; tag = "坐姿·床沿";
+    } else if (hasSofa && /坐|靠|窝/.test(text)) {
+      pose = "sit_sofa"; tag = "坐姿·沙发";
+    } else if (/跳|跃|腾空|离地|浮空/.test(text) || rawPose === "jump") {
       pose = "jump"; tag = "动态跳跃";
     } else if (/举枪|瞄准|端枪|射击|举水枪|双手举/.test(text)) {
       pose = "aim"; tag = "举枪瞄准";
@@ -231,25 +352,31 @@
       pose = "guard"; tag = "抬手格挡";
     } else if (hasBike && /靠|搭在油箱|脚踏|压/.test(text) && !/背影|背身|走向/.test(text)) {
       pose = "lean_bike"; tag = "侧身靠机车";
-    } else if (/坐|折叠椅|椅背|长椅|沙发/.test(text) || rawPose === "sit") {
+    } else if (rawPose === "touch_curtain" || (hasCurtain && /撩|轻触|碰窗帘|拉窗帘|拨/.test(text))) {
+      pose = "touch_curtain"; tag = /回头|回眸/.test(text) ? "回眸撩帘" : "窗边撩帘";
+    } else if (rawPose === "walk_toward" || /走向镜头|走过来|慢步走|迎面走|走向前景|步伐慢/.test(text)) {
+      pose = "walk_toward"; tag = "迎面缓步";
+    } else if (/坐|折叠椅|椅背|长椅/.test(text) || rawPose === "sit") {
       pose = "sit_chair"; tag = hasChair ? "坐姿·座椅" : "坐姿";
-    } else if (/趴桌|打盹|睡/.test(text) || rawPose === "sleep") {
+    } else if (!hasBed && (/趴桌|伏案|打盹|趴着睡/.test(text) || rawPose === "sleep")) {
       pose = "sleep"; tag = "伏案小憩";
-    } else if (/桌/.test(text) || rawPose === "desk") {
+    } else if (!hasBed && (/桌前|书桌|课桌|餐桌/.test(sceneText) || rawPose === "desk")) {
       pose = "desk"; tag = "桌前互动";
     } else if (/扶帽|压帽|碰帽|帽檐/.test(text)) {
       pose = "hat_tip"; tag = "手扶帽檐";
+    } else if ((size === "特写" || size === "近景") && /触发梢|摸头发|轻触发|拨发|撩发/.test(text)) {
+      pose = "touch_hair"; tag = "轻触发梢";
     } else if (/托腮|捧脸|捂嘴|摸脸/.test(text)) {
       pose = "chin_rest"; tag = "托腮特写";
     } else if (/比耶|剪刀手|比心|敬礼/.test(text)) {
       pose = "v_sign"; tag = /敬礼/.test(text) ? "敬礼" : "手势互动";
     } else if (/蹲|半蹲|单膝|跪/.test(text)) {
       pose = "crouch"; tag = "低姿蹲跪";
-    } else if (/奔跑|冲刺|疾走|跑/.test(text) || rawPose === "run") {
+    } else if (/奔跑|冲刺|疾走|飞奔|快跑|跑起来/.test(text) || rawPose === "run") {
       pose = "run"; tag = "奔跑动态";
     } else if (/背靠背/.test(text) || rawPose === "backtoback") {
       pose = "backtoback"; tag = "背靠背";
-    } else if (/背影|背身|走远|走向|离开|远去/.test(text) || rawPose === "walkaway") {
+    } else if (/背影|背身|走远|离开|远去/.test(text) || (/走向/.test(text) && !/走向镜头|走向前景/.test(text)) || rawPose === "walkaway") {
       pose = "walkaway"; tag = "背影前行";
     } else if (/回眸|回头|侧背/.test(text)) {
       pose = "glance_back"; tag = "回眸侧身";
@@ -257,7 +384,7 @@
       pose = "arms_crossed"; tag = "抱胸气场";
     } else if (/双拳|握拳|微微外张|胸肩展开/.test(text)) {
       pose = "power_stand"; tag = "握拳气场";
-    } else if (/靠墙|倚靠|斜靠|靠车/.test(text)) {
+    } else if (/靠墙|倚靠|斜靠|靠车|靠窗/.test(text)) {
       pose = "lean"; tag = "倚靠放松";
     } else if (/伸手|指向|递|拉手/.test(text) || rawPose === "reach") {
       pose = "reach"; tag = "伸手互动";
@@ -279,22 +406,29 @@
       pose = "closeup"; tag = "眼神特写";
     }
 
+    const hasDesk = !hasBed && (pose === "desk" || pose === "sleep");
+
     return {
       pose, tag, prop, hat, mood,
-      hasChair: hasChair || pose === "sit_chair",
+      hasBed,
+      hasSofa,
+      hasChair: !hasBed && !hasSofa && (hasChair || pose === "sit_chair"),
       hasDesk,
       hasBokeh,
       lowAngle,
       highAngle,
       xOffset,
+      reachCam: /伸向镜头|手臂伸向|伸手向镜头|纵深/.test(sceneText),
+      legBent: /单腿曲起|盘腿|曲腿/.test(sceneText),
       hairFlow: pose === "jump" || pose === "run" || /动感|飘/.test(text),
       weaponRaised: pose === "jump" && /举武器|举起|向上/.test(text),
       weaponShoulder: pose === "sit_chair" && /靠肩|扛/.test(text),
       armChairBack: pose === "sit_chair" && /搭椅背|扶椅/.test(text),
-      beamBlue: /蓝|青|赛博|冷光/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
-      beamWarm: /暖|橙|夕阳|黄昏|金/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
+      beamBlue: /蓝|青|赛博|冷光|冷色/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
+      beamWarm: /暖|橙|夕阳|黄昏|金|3200K|台灯/.test(`${compTxt} ${angleTxt} ${shot.title || ""}`),
       lookSide: /看向画外|看侧方|望向远处/.test(text) ? "right" : "cam",
-      headTilt: /头微侧|歪头/.test(text) ? -7 : (pose === "glance_back" ? 6 : (pose === "aim" || pose === "lean_bike" ? -4 : 0)),
+      lookDown: /低头|垂落|垂眸|俯视/.test(text),
+      headTilt: /头微侧|歪头/.test(text) ? -7 : (/低头|垂落/.test(text) ? 6 : (pose === "glance_back" || pose === "touch_curtain" ? 6 : (pose === "aim" || pose === "lean_bike" ? -4 : 0))),
     };
   }
 
@@ -453,22 +587,352 @@
     </g>`;
   }
 
-  function drawCustomPropMarker(cx, baseY, label, night) {
-    const w = Math.max(54, Math.min(96, textCols(label) * 6 + 22));
-    const h = 38;
-    const x = cx - w / 2, y = baseY - h;
+  /* ---------- 室内卧室/家具/建筑透视矢量库（床/地毯/窗帘/窗户/台灯/门框/沙发/浴缸等） ---------- */
+  function drawBed(cx, baseY, hgt, isWide, night, label = "床") {
+    const u = (hgt || 140) / 100;
+    const bw = isWide ? 236 : 196;
+    const xL = Math.max(16, Math.min(384 - bw, cx - bw * 0.56));
+    const xR = xL + bw;
+    const topY = baseY - 32 * u;
+    const matH = Math.max(18, 16 * u);
+    const frameY = topY + matH;
+    const hbH = Math.max(46, 38 * u);
+    const wood = night ? "#4a3b52" : "#9c7450";
+    const woodDark = night ? "#2b2033" : "#5e432b";
+    const sheet = night ? "#304868" : "#f7f3eb";
+    const sheetStroke = night ? "#5d7fa8" : "#b8ab96";
+    const quilt = night ? "#3c5e8a" : "#7fa9c9";
+    const quiltDark = night ? "#263f61" : "#4d7799";
+    const pillow = night ? "#5b79a1" : "#ffffff";
+    return `<g>
+      <ellipse cx="${(xL + bw * 0.5).toFixed(1)}" cy="${(baseY + 2).toFixed(1)}" rx="${(bw * 0.48).toFixed(1)}" ry="7" fill="rgba(12,24,40,0.22)"/>
+      <!-- 床头板与床腿 -->
+      <rect x="${xL.toFixed(1)}" y="${(topY - hbH).toFixed(1)}" width="16" height="${(baseY - (topY - hbH)).toFixed(1)}" rx="5" fill="${wood}" stroke="${woodDark}" stroke-width="1.6"/>
+      <rect x="${(xL + 14).toFixed(1)}" y="${(topY - hbH + 6).toFixed(1)}" width="${(bw * 0.36).toFixed(1)}" height="${(hbH - 4).toFixed(1)}" rx="5" fill="${wood}" opacity="0.88" stroke="${woodDark}" stroke-width="1.4"/>
+      <rect x="${(xR - 12).toFixed(1)}" y="${(frameY - 4).toFixed(1)}" width="11" height="${(baseY - frameY + 5).toFixed(1)}" rx="3" fill="${wood}" stroke="${woodDark}" stroke-width="1.4"/>
+      <!-- 枕头 -->
+      <ellipse cx="${(xL + 42).toFixed(1)}" cy="${(topY - 7).toFixed(1)}" rx="24" ry="11" transform="rotate(-12 ${(xL + 42).toFixed(1)} ${(topY - 7).toFixed(1)})" fill="${pillow}" stroke="${sheetStroke}" stroke-width="1.3"/>
+      <ellipse cx="${(xL + 66).toFixed(1)}" cy="${(topY - 4).toFixed(1)}" rx="22" ry="9.5" transform="rotate(-6 ${(xL + 66).toFixed(1)} ${(topY - 4).toFixed(1)})" fill="${pillow}" stroke="${sheetStroke}" stroke-width="1.2"/>
+      <!-- 床垫与垂坠被子 -->
+      <rect x="${(xL + 12).toFixed(1)}" y="${topY.toFixed(1)}" width="${(bw - 14).toFixed(1)}" height="${matH.toFixed(1)}" rx="6" fill="${sheet}" stroke="${sheetStroke}" stroke-width="1.5"/>
+      <path d="M${(xL + 72).toFixed(1)} ${(topY - 2).toFixed(1)} Q${(xL + bw * 0.68).toFixed(1)} ${(topY - 9).toFixed(1)} ${(xR - 2).toFixed(1)} ${(topY + 2).toFixed(1)} L${(xR - 2).toFixed(1)} ${(frameY + 6).toFixed(1)} Q${(xL + bw * 0.64).toFixed(1)} ${(frameY + 12).toFixed(1)} ${(xL + 78).toFixed(1)} ${(frameY + 4).toFixed(1)} Z"
+            fill="${quilt}" stroke="${quiltDark}" stroke-width="1.4" stroke-linejoin="round"/>
+      <!-- 床架侧梁 -->
+      <rect x="${(xL + 10).toFixed(1)}" y="${frameY.toFixed(1)}" width="${(bw - 10).toFixed(1)}" height="10" rx="3" fill="${wood}" stroke="${woodDark}" stroke-width="1.4"/>
+      <rect x="${(xL + 18).toFixed(1)}" y="${(frameY - 2).toFixed(1)}" width="30" height="13" rx="4" fill="${night ? "rgba(18,32,52,0.82)" : "rgba(255,255,255,0.85)"}"/>
+      <text x="${(xL + 33).toFixed(1)}" y="${(frameY + 7.5).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="600" fill="${night ? "#cfe5ff" : "#4a3825"}">${esc(label)}</text>
+    </g>`;
+  }
+
+  function drawOverheadBed(night) {
+    const wood = night ? "#3b2f45" : "#8f6845";
+    const woodDark = night ? "#201829" : "#5a3d24";
+    const sheet = night ? "#243b59" : "#f5f1e8";
+    const sheetLine = night ? "#496991" : "#cfc4b2";
+    const pillow = night ? "#3d5a80" : "#ffffff";
+    const duvet = night ? "#345175" : "#9dbcd4";
+    const duvetDark = night ? "#1f344d" : "#5e829e";
+    return `<g>
+      <!-- 俯拍 90° 卧室床面框架 -->
+      <rect x="28" y="12" width="344" height="226" rx="10" fill="${sheet}" stroke="${woodDark}" stroke-width="2.4"/>
+      <!-- 床头板 -->
+      <rect x="24" y="10" width="352" height="18" rx="5" fill="${wood}" stroke="${woodDark}" stroke-width="1.6"/>
+      <!-- 两只枕头 -->
+      <rect x="52" y="34" width="132" height="52" rx="14" fill="${pillow}" stroke="${sheetLine}" stroke-width="1.6"/>
+      <path d="M68 58 Q118 65 168 56" fill="none" stroke="${sheetLine}" stroke-width="1.2" opacity="0.7"/>
+      <rect x="216" y="34" width="132" height="52" rx="14" fill="${pillow}" stroke="${sheetLine}" stroke-width="1.6"/>
+      <path d="M232 58 Q282 65 332 56" fill="none" stroke="${sheetLine}" stroke-width="1.2" opacity="0.7"/>
+      <!-- 床单柔和褶皱 -->
+      <path d="M46 112 Q120 124 192 108 M210 120 Q285 130 352 115" fill="none" stroke="${sheetLine}" stroke-width="1.2" opacity="0.55"/>
+      <!-- 对角线揉皱被褥 -->
+      <path d="M28 168 Q135 144 245 164 T372 146 V238 H28 Z" fill="${duvet}" opacity="0.88" stroke="${duvetDark}" stroke-width="1.6"/>
+      <path d="M56 196 Q155 178 265 198 M112 222 Q220 206 336 220" fill="none" stroke="${duvetDark}" stroke-width="1.3" opacity="0.45"/>
+    </g>`;
+  }
+
+  function drawLyingMannequin(cx, cy, opts = {}) {
+    const idx = opts.colorIdx || 0;
+    const col = opts.color || CHAR_COLORS[idx % CHAR_COLORS.length];
+    const light = CHAR_LIGHT[idx % CHAR_LIGHT.length];
+    const dark = CHAR_DARK[idx % CHAR_DARK.length];
+    const spec = opts.spec || {};
+    const reachCam = !!spec.reachCam;
+    const headX = cx - 44, headY = cy - 42;
+    const shL = [headX - 8, headY + 26], shR = [headX + 20, headY + 14];
+    const hipL = [cx - 8, cy + 28], hipR = [cx + 22, cy + 16];
+    const legL = [hipL, [cx + 24, cy + 56], [cx + 46, cy + 84]];
+    const legR = [hipR, [cx + 58, cy + 42], [cx + 88, cy + 62]];
+    const armSide = [shL, [headX - 28, headY + 52], [headX - 20, headY + 80]];
+    const armReach = reachCam
+      ? [shR, [cx + 28, cy - 12], [cx + 62, cy - 4]]
+      : [shR, [headX + 46, headY + 24], [headX + 62, headY + 46]];
+    const mood = spec.mood || "determined";
+    const browAng = mood === "determined" ? 1.4 : 0;
+
+    return `<g>
+      <!-- 枕上散开长发（俯拍辐射轮廓） -->
+      <path d="M${headX - 30} ${headY - 10} C${headX - 38} ${headY - 34}, ${headX + 12} ${headY - 38}, ${headX + 28} ${headY - 18}
+               C${headX + 38} ${headY - 2}, ${headX + 22} ${headY + 24}, ${headX - 18} ${headY + 26}
+               C${headX - 36} ${headY + 20}, ${headX - 36} ${headY + 2}, ${headX - 30} ${headY - 10} Z"
+            fill="${col}" opacity="0.9" stroke="${dark}" stroke-width="1.3"/>
+      <!-- 腿部（平躺于被褥上） -->
+      ${drawLimb(legL[0], legL[1], legL[2], 9.5, 7.5, light, dark, "footL")}
+      ${drawLimb(legR[0], legR[1], legR[2], 9.5, 7.5, light, dark, "footR")}
+      <!-- 躯干（对角线仰躺） -->
+      <polygon points="${shL[0]},${shL[1]} ${shR[0]},${shR[1]} ${hipR[0]},${hipR[1]} ${hipL[0]},${hipL[1]}"
+               fill="${light}" stroke="${dark}" stroke-width="1.8" stroke-linejoin="round"/>
+      <polygon points="${(shL[0] + hipL[0]) / 2},${(shL[1] + hipL[1]) / 2} ${(shR[0] + hipR[0]) / 2},${(shR[1] + hipR[1]) / 2} ${hipR[0] + 6},${hipR[1] + 10} ${hipL[0] - 4},${hipL[1] + 12}"
+               fill="${col}" opacity="0.82" stroke="${dark}" stroke-width="1.5" stroke-linejoin="round"/>
+      <!-- 头部与面朝镜头表情 -->
+      <g transform="rotate(-18 ${headX} ${headY})">
+        <ellipse cx="${headX}" cy="${headY}" rx="15" ry="16.5" fill="#ffe6cb" stroke="${dark}" stroke-width="1.5"/>
+        <line x1="${headX - 9}" y1="${headY - 3 - browAng}" x2="${headX - 3}" y2="${headY - 3 + browAng}" stroke="${dark}" stroke-width="1.4" stroke-linecap="round"/>
+        <line x1="${headX + 3}" y1="${headY - 3 + browAng}" x2="${headX + 9}" y2="${headY - 3 - browAng}" stroke="${dark}" stroke-width="1.4" stroke-linecap="round"/>
+        <circle cx="${headX - 5.8}" cy="${headY + 1.5}" r="2.3" fill="#1f2d3d"/><circle cx="${headX + 5.8}" cy="${headY + 1.5}" r="2.3" fill="#1f2d3d"/>
+        <circle cx="${headX - 6.4}" cy="${headY + 0.8}" r="0.8" fill="#fff"/><circle cx="${headX + 5.2}" cy="${headY + 0.8}" r="0.8" fill="#fff"/>
+        <path d="M${headX - 3.5} ${headY + 8} q3.5 ${mood === "smile" ? 3 : 0.8} 7 0" fill="none" stroke="#a65a5a" stroke-width="1.4" stroke-linecap="round"/>
+        <path d="M${headX - 15.5} ${headY - 2} A15.5 16 0 0 1 ${headX + 15.5} ${headY - 2} L${headX + 10} ${headY - 7} L${headX + 2} ${headY - 3} L${headX - 5} ${headY - 8} L${headX - 11} ${headY - 3} Z" fill="${col}" stroke="${dark}" stroke-width="1"/>
+      </g>
+      <!-- 放身侧的手臂 -->
+      ${drawLimb(armSide[0], armSide[1], armSide[2], 7.2, 5.8, "#ffe6cb", dark, "hand")}
+      <!-- 伸向镜头的透视手臂（近大远小纵深感） -->
+      ${drawLimb(armReach[0], armReach[1], armReach[2], 7.5, reachCam ? 9.2 : 5.8, "#ffe6cb", dark, "hand")}
+      ${reachCam ? `<g transform="translate(${armReach[2][0]} ${armReach[2][1]})">
+        <ellipse cx="4" cy="0" rx="13" ry="11" fill="#ffe6cb" stroke="${dark}" stroke-width="1.8"/>
+        <path d="M2 -10 L10 -16 M7 -8 L16 -12 M10 -3 L19 -5 M10 3 L18 4 M2 9 L8 15" stroke="${dark}" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M2 -10 L10 -16 M7 -8 L16 -12 M10 -3 L19 -5 M10 3 L18 4 M2 9 L8 15" stroke="#ffe6cb" stroke-width="1.4" stroke-linecap="round"/>
+      </g>` : ""}
+    </g>`;
+  }
+
+  function drawRug(cx, floorY, isWide, night) {
+    const rw = isWide ? 186 : 146;
+    const x = Math.max(24, Math.min(376 - rw, cx - rw / 2));
+    const y0 = floorY + 1, y1 = Math.min(242, floorY + 24);
+    const fill = night ? "#3a4c6e" : "#e3d3be";
+    const inner = night ? "#506991" : "#caa984";
+    const stroke = night ? "#6d88b5" : "#9c7a56";
     return `<g opacity="0.92">
-      <ellipse cx="${cx.toFixed(1)}" cy="${(baseY + 1).toFixed(1)}" rx="${(w * 0.45).toFixed(1)}" ry="4" fill="rgba(22,40,63,0.14)"/>
+      <polygon points="${(x + 16).toFixed(1)},${y0} ${(x + rw - 16).toFixed(1)},${y0} ${x + rw},${y1} ${x},${y1}" fill="${fill}" stroke="${stroke}" stroke-width="1.4"/>
+      <polygon points="${(x + 26).toFixed(1)},${y0 + 4} ${(x + rw - 26).toFixed(1)},${y0 + 4} ${x + rw - 12},${y1 - 4} ${x + 12},${y1 - 4}" fill="none" stroke="${inner}" stroke-width="1.5" stroke-dasharray="6 3"/>
+    </g>`;
+  }
+
+  function drawCurtain(pos, isFg, blur, night) {
+    const onRight = String(pos || "").includes("right");
+    const w = isFg ? 86 : 64;
+    const fill = night ? "#6084b0" : "#d9e6f3";
+    const fold = night ? "#99bce3" : "#7e9bb8";
+    const rod = night ? "#8fb3db" : "#4f6780";
+    const op = blur ? 0.72 : (isFg ? 0.86 : 0.78);
+    const xStart = onRight ? (400 - w) : 0;
+    const curveX = onRight ? (400 - w + 18) : (w - 18);
+    const edgeX = onRight ? (400 - w - 8) : (w + 8);
+    const rodX1 = onRight ? 268 : 0, rodX2 = onRight ? 400 : 132;
+    return `<g opacity="${op}">
+      <line x1="${rodX1}" y1="15" x2="${rodX2}" y2="15" stroke="${rod}" stroke-width="3.2"/>
+      ${[0, 1, 2, 3].map(i => `<circle cx="${onRight ? (400 - 14 - i * 20) : (14 + i * 20)}" cy="15" r="2.6" fill="none" stroke="${rod}" stroke-width="1.4"/>`).join("")}
+      <path d="M${xStart} 16 H${onRight ? 400 : w} V248 Q${curveX} 184 ${edgeX} 122 Q${curveX} 64 ${xStart} 16 Z"
+            fill="${fill}" stroke="${fold}" stroke-width="1.6"/>
+      <path d="M${onRight ? 368 : 22} 18 Q${onRight ? 352 : 36} 118 ${onRight ? 372 : 26} 244 M${onRight ? 386 : 44} 18 Q${onRight ? 370 : 56} 120 ${onRight ? 388 : 48} 244 M${onRight ? 348 : 62} 18 Q${onRight ? 334 : 74} 114 ${onRight ? 350 : 66} 244"
+            fill="none" stroke="${fold}" stroke-width="1.7" opacity="0.82"/>
+      <rect x="${onRight ? 344 : 12}" y="198" width="38" height="14" rx="4" fill="${night ? "rgba(18,32,52,0.8)" : "rgba(255,255,255,0.88)"}"/>
+      <text x="${onRight ? 363 : 31}" y="208" text-anchor="middle" font-size="8.8" font-weight="600" fill="${night ? "#dcecff" : "#3a546e"}">窗帘</text>
+    </g>`;
+  }
+
+  function drawWindow(px, night, spec) {
+    const wx = Math.max(52, Math.min(348, px));
+    const glass = night ? "#2d4e78" : "#dff1ff";
+    const frame = night ? "#7597bd" : "#56708a";
+    return `<g opacity="0.86">
+      <g transform="translate(${wx.toFixed(1)} 104)">
+        <rect x="-36" y="-56" width="72" height="112" rx="3" fill="${glass}" stroke="${frame}" stroke-width="2.4"/>
+        <line x1="0" y1="-56" x2="0" y2="56" stroke="${frame}" stroke-width="2"/>
+        <line x1="-36" y1="0" x2="36" y2="0" stroke="${frame}" stroke-width="2"/>
+        <rect x="-42" y="56" width="84" height="6" rx="2" fill="${frame}"/>
+        <!-- 玻璃反光斜纹 -->
+        <path d="M-26 -42 L-8 -22 M8 14 L26 34" stroke="#ffffff" stroke-width="2" opacity="0.45" stroke-linecap="round"/>
+      </g>
+    </g>`;
+  }
+
+  function drawDoorframe(isFg, night) {
+    const col = night ? "#0e1a2b" : "#3a4d61";
+    const edge = night ? "#3c5b82" : "#6c8299";
+    if (isFg) {
+      return `<g opacity="0.82">
+        <path d="M0 0 H400 V24 H44 V250 H0 Z M356 24 H400 V250 H356 Z" fill="${col}"/>
+        <path d="M44 250 V24 H356 V250" fill="none" stroke="${edge}" stroke-width="2.4"/>
+      </g>`;
+    }
+    return `<g opacity="0.65">
+      <rect x="136" y="42" width="128" height="172" fill="none" stroke="${edge}" stroke-width="5"/>
+      <rect x="144" y="50" width="112" height="164" fill="none" stroke="${edge}" stroke-width="1.6" opacity="0.7"/>
+    </g>`;
+  }
+
+  function drawTableLamp(px, baseY, isClose, isFg, blur, night) {
+    const lx = isClose ? (px >= 200 ? 316 : 84) : Math.max(46, Math.min(354, px));
+    const ly = isClose ? 248 : baseY;
+    const sc = isClose ? 1.55 : (isFg ? 1.15 : 0.92);
+    const op = blur ? 0.82 : 0.96;
+    const gid = "tl_glow_" + Math.random().toString(36).slice(2, 7);
+    return `<g transform="translate(${lx.toFixed(1)} ${ly.toFixed(1)}) scale(${sc.toFixed(2)})" opacity="${op}">
+      <defs>
+        <radialGradient id="${gid}" cx="50%" cy="45%" r="55%">
+          <stop offset="0%" stop-color="#ffe599" stop-opacity="0.72"/>
+          <stop offset="60%" stop-color="#ffd166" stop-opacity="0.22"/>
+          <stop offset="100%" stop-color="#ffd166" stop-opacity="0"/>
+        </radialGradient>
+      </defs>
+      <!-- 暖色光晕 -->
+      <circle cx="0" cy="-46" r="46" fill="url(#${gid})"/>
+      <polygon points="-17,-34 17,-34 34,2 -34,2" fill="#ffe599" opacity="0.22"/>
+      <!-- 底座与灯杆 -->
+      <ellipse cx="0" cy="0" rx="16" ry="4.5" fill="#4e5d6c" stroke="#22303e" stroke-width="1.3"/>
+      <path d="M-8 0 Q-9 -14 -4 -22 H4 Q9 -14 8 0 Z" fill="#c79563" stroke="#5e3e1e" stroke-width="1.3"/>
+      <line x1="0" y1="-22" x2="0" y2="-36" stroke="#4e5d6c" stroke-width="2.8"/>
+      <!-- 暖光百褶灯罩 -->
+      <polygon points="-14,-62 14,-62 24,-34 -24,-34" fill="#fff3d1" stroke="#b5833c" stroke-width="1.6" stroke-linejoin="round"/>
+      <line x1="-8" y1="-62" x2="-12" y2="-34" stroke="#e5c17b" stroke-width="1"/>
+      <line x1="0" y1="-62" x2="0" y2="-34" stroke="#e5c17b" stroke-width="1"/>
+      <line x1="8" y1="-62" x2="12" y2="-34" stroke="#e5c17b" stroke-width="1"/>
+      <ellipse cx="0" cy="-34" rx="10" ry="3.2" fill="#ffe082"/>
+    </g>`;
+  }
+
+  function drawFloorLamp(px, floorY, night) {
+    const lx = Math.max(42, Math.min(358, px));
+    return `<g transform="translate(${lx.toFixed(1)} ${floorY.toFixed(1)})">
+      <ellipse cx="0" cy="0" rx="16" ry="4" fill="#3c4f63"/>
+      <line x1="0" y1="0" x2="0" y2="-118" stroke="#4a5f75" stroke-width="3"/>
+      <polygon points="-13,-142 13,-142 22,-116 -22,-116" fill="#fff2cc" stroke="#b5833c" stroke-width="1.5"/>
+      <polygon points="-18,-116 18,-116 38,-14 -38,-14" fill="#ffe599" opacity="${night ? "0.22" : "0.16"}"/>
+    </g>`;
+  }
+
+  function drawSofa(cx, baseY, hgt, night) {
+    const u = (hgt || 150) / 100;
+    const sw = 136 * Math.min(1.15, u * 0.72);
+    const xL = Math.max(24, Math.min(376 - sw, cx - sw / 2));
+    const seatY = baseY - 30 * u;
+    const backY = seatY - 34 * u;
+    const col = night ? "#3f5878" : "#c29b7a";
+    const dark = night ? "#22344d" : "#6e4f35";
+    return `<g>
+      <ellipse cx="${(xL + sw / 2).toFixed(1)}" cy="${(baseY + 2).toFixed(1)}" rx="${(sw * 0.5).toFixed(1)}" ry="5.5" fill="rgba(16,28,44,0.18)"/>
+      <rect x="${(xL + 8).toFixed(1)}" y="${backY.toFixed(1)}" width="${(sw - 16).toFixed(1)}" height="${(seatY - backY + 12).toFixed(1)}" rx="10" fill="${col}" stroke="${dark}" stroke-width="1.6"/>
+      <rect x="${xL.toFixed(1)}" y="${(seatY - 10).toFixed(1)}" width="16" height="${(baseY - seatY + 8).toFixed(1)}" rx="6" fill="${col}" stroke="${dark}" stroke-width="1.5"/>
+      <rect x="${(xL + sw - 16).toFixed(1)}" y="${(seatY - 10).toFixed(1)}" width="16" height="${(baseY - seatY + 8).toFixed(1)}" rx="6" fill="${col}" stroke="${dark}" stroke-width="1.5"/>
+      <rect x="${(xL + 12).toFixed(1)}" y="${seatY.toFixed(1)}" width="${(sw - 24).toFixed(1)}" height="${(baseY - seatY - 2).toFixed(1)}" rx="5" fill="${night ? "#4e6d94" : "#d8b89a"}" stroke="${dark}" stroke-width="1.5"/>
+    </g>`;
+  }
+
+  function drawNightstand(px, floorY, night) {
+    const x = Math.max(36, Math.min(364, px));
+    return `<g transform="translate(${x.toFixed(1)} ${floorY.toFixed(1)})">
+      <rect x="-22" y="-38" width="44" height="34" rx="3" fill="${night ? "#3d3348" : "#b0845a"}" stroke="${night ? "#231b2b" : "#5e432b"}" stroke-width="1.4"/>
+      <line x1="-18" y1="-21" x2="18" y2="-21" stroke="${night ? "#5c4e6b" : "#7d5b3b"}" stroke-width="1.2"/>
+      <circle cx="0" cy="-29" r="2" fill="#e5c17b"/><circle cx="0" cy="-12" r="2" fill="#e5c17b"/>
+      <rect x="-18" y="-4" width="4" height="5" fill="#5e432b"/><rect x="14" y="-4" width="4" height="5" fill="#5e432b"/>
+    </g>`;
+  }
+
+  function drawBookshelf(px, floorY, night) {
+    const x = Math.max(44, Math.min(356, px));
+    return `<g transform="translate(${x.toFixed(1)} ${floorY.toFixed(1)})" opacity="0.88">
+      <rect x="-32" y="-118" width="64" height="118" rx="3" fill="${night ? "#2d3b52" : "#9c734b"}" stroke="${night ? "#1a2536" : "#5c3f22"}" stroke-width="1.6"/>
+      ${[-86, -54, -22].map(y => `
+        <line x1="-28" y1="${y}" x2="28" y2="${y}" stroke="${night ? "#4a6185" : "#6b4a2b"}" stroke-width="2.2"/>
+        <rect x="-24" y="${y - 22}" width="8" height="21" fill="#d96b6b"/>
+        <rect x="-14" y="${y - 19}" width="7" height="18" fill="#5ea8ff"/>
+        <rect x="-5" y="${y - 24}" width="9" height="23" fill="#63b883"/>
+        <rect x="7" y="${y - 18}" width="8" height="17" fill="#f0c15a"/>
+      `).join("")}
+    </g>`;
+  }
+
+  function drawBathtub(px, floorY, night) {
+    const x = Math.max(84, Math.min(316, px));
+    return `<g transform="translate(${x.toFixed(1)} ${floorY.toFixed(1)})">
+      <path d="M-64 -40 H64 V-12 Q64 0 46 0 H-46 Q-64 0 -64 -12 Z" fill="${night ? "#425c7a" : "#ffffff"}" stroke="#5b7591" stroke-width="2"/>
+      <rect x="-68" y="-45" width="136" height="8" rx="4" fill="${night ? "#5c7ca3" : "#e8f2fa"}" stroke="#5b7591" stroke-width="1.5"/>
+      <path d="M52 -45 V-60 Q52 -66 44 -64" fill="none" stroke="#8fa6bd" stroke-width="2.5" stroke-linecap="round"/>
+    </g>`;
+  }
+
+  function drawStaircase(px, floorY, night) {
+    const onLeft = px < 200;
+    const col = night ? "#334b6b" : "#c6d3df";
+    const stroke = night ? "#5c7ca3" : "#6a8096";
+    const steps = [0, 1, 2, 3, 4].map(i => {
+      const w = 110 - i * 18;
+      const sx = onLeft ? 16 : (384 - w);
+      const sy = floorY - (i + 1) * 20;
+      return `<rect x="${sx}" y="${sy}" width="${w}" height="20" fill="${col}" stroke="${stroke}" stroke-width="1.3"/>`;
+    }).join("");
+    return `<g opacity="0.82">${steps}</g>`;
+  }
+
+  function drawDeskTable(px, floorY, night) {
+    const x = Math.max(56, Math.min(344, px));
+    return `<g transform="translate(${x.toFixed(1)} ${floorY.toFixed(1)})">
+      <rect x="-44" y="-48" width="88" height="8" rx="2.5" fill="${night ? "#4a3b52" : "#a87e54"}" stroke="${night ? "#261c2e" : "#5e4328"}" stroke-width="1.4"/>
+      <rect x="-36" y="-40" width="6" height="40" fill="${night ? "#382c40" : "#805e3c"}"/>
+      <rect x="30" y="-40" width="6" height="40" fill="${night ? "#382c40" : "#805e3c"}"/>
+    </g>`;
+  }
+
+  /* ---------- 第 2 层（自托管 450+ GitHub 开源矢量素材） & 第 3 层（AI 内联安全 SVG）渲染 ---------- */
+  function drawLibraryPropIcon(cx, baseY, icon, label, opts = {}) {
+    const size = opts.isFg ? 56 : (opts.isBg ? 40 : 48);
+    const x = cx - size / 2;
+    const y = baseY - size - 4;
+    const night = !!opts.night;
+    const scoped = (global.PropIcons && global.PropIcons.scopeSvg) ? global.PropIcons.scopeSvg(icon.b) : icon.b;
+    const body = icon.m
+      ? `<g fill="${night ? "#d2e6ff" : "#324c66"}">${scoped}</g>`
+      : scoped;
+    const lblW = Math.max(36, Math.min(82, textCols(label) * 5.6 + 14));
+    return `<g opacity="${opts.blur ? "0.78" : "0.96"}">
+      <ellipse cx="${cx.toFixed(1)}" cy="${(baseY - 1).toFixed(1)}" rx="${(size * 0.42).toFixed(1)}" ry="4.2" fill="rgba(16,30,48,0.18)"/>
+      <svg x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${size}" height="${size}" viewBox="0 0 ${icon.w || 32} ${icon.h || 32}">${body}</svg>
+      <rect x="${(cx - lblW / 2).toFixed(1)}" y="${(baseY - 4).toFixed(1)}" width="${lblW.toFixed(0)}" height="14" rx="4" fill="${night ? "rgba(18,32,52,0.82)" : "rgba(255,255,255,0.88)"}"/>
+      <text x="${cx.toFixed(1)}" y="${(baseY + 6).toFixed(1)}" text-anchor="middle" font-size="8.8" font-weight="600" fill="${night ? "#dcecff" : "#2b4157"}">${esc(label)}</text>
+    </g>`;
+  }
+
+  function drawAiInlineSvgProp(cx, baseY, safeSvg, label, opts = {}) {
+    const size = opts.isFg ? 56 : (opts.isBg ? 42 : 50);
+    const x = cx - size / 2;
+    const y = baseY - size - 4;
+    const night = !!opts.night;
+    const lblW = Math.max(36, Math.min(82, textCols(label) * 5.6 + 14));
+    return `<g opacity="0.96">
+      <ellipse cx="${cx.toFixed(1)}" cy="${(baseY - 1).toFixed(1)}" rx="${(size * 0.42).toFixed(1)}" ry="4.2" fill="rgba(16,30,48,0.18)"/>
+      <svg x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${size}" height="${size}" viewBox="0 0 64 64">${safeSvg}</svg>
+      <rect x="${(cx - lblW / 2).toFixed(1)}" y="${(baseY - 4).toFixed(1)}" width="${lblW.toFixed(0)}" height="14" rx="4" fill="${night ? "rgba(18,32,52,0.82)" : "rgba(255,255,255,0.88)"}"/>
+      <text x="${cx.toFixed(1)}" y="${(baseY + 6).toFixed(1)}" text-anchor="middle" font-size="8.8" font-weight="600" fill="${night ? "#dcecff" : "#2b4157"}">${esc(label)}</text>
+    </g>`;
+  }
+
+  function drawCustomPropMarker(cx, baseY, label, night) {
+    const w = Math.max(54, Math.min(92, textCols(label) * 6 + 20));
+    const h = 34;
+    const x = cx - w / 2, y = baseY - h;
+    return `<g opacity="0.9">
+      <ellipse cx="${cx.toFixed(1)}" cy="${(baseY + 1).toFixed(1)}" rx="${(w * 0.42).toFixed(1)}" ry="3.6" fill="rgba(22,40,63,0.14)"/>
       <rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(0)}" height="${h}" rx="7"
-            fill="${night ? "rgba(44,74,110,0.68)" : "rgba(255,255,255,0.85)"}"
-            stroke="${night ? "#82d4f7" : "#3a5b7c"}" stroke-width="1.5" stroke-dasharray="5 3"/>
-      <text x="${cx.toFixed(1)}" y="${(y + 16).toFixed(1)}" text-anchor="middle" font-size="11" fill="${night ? "#9fd8a8" : "#2f7d57"}">📦</text>
-      <text x="${cx.toFixed(1)}" y="${(y + 30).toFixed(1)}" text-anchor="middle" font-size="10" font-weight="600" fill="${night ? "#e5f0ff" : "#25384b"}">${esc(label)}</text>
+            fill="${night ? "rgba(44,74,110,0.72)" : "rgba(255,255,255,0.88)"}"
+            stroke="${night ? "#82d4f7" : "#4b6b8a"}" stroke-width="1.4"/>
+      <circle cx="${cx.toFixed(1)}" cy="${(y + 11).toFixed(1)}" r="4.5" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.5"/>
+      <text x="${cx.toFixed(1)}" y="${(y + 27).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="${night ? "#e5f0ff" : "#25384b"}">${esc(label)}</text>
     </g>`;
   }
 
   function renderScenePropItem(item, ctx) {
-    const { floorY, aspect, night, spec, centerX } = ctx;
+    const { floorY, aspect, night, spec, centerX, hgt, isPortraitClose } = ctx;
     const isWide = aspect === "16:9";
     const leftEdge = isWide ? 82 : 142;
     const rightEdge = isWide ? 314 : 258;
@@ -483,13 +947,38 @@
     };
     const isBg = item.pos === "bg_right" || item.pos === "bg_left" || item.pos === "bg_top";
     const isFg = item.pos === "fg_left" || item.pos === "fg_right";
-    const base = isBg ? (floorY - 26) : (isFg ? (floorY + 6) : (floorY + 3));
+    const base = isBg ? (floorY - 22) : (isFg ? (floorY + 6) : (floorY + 3));
     const px = posX(item.pos);
 
     switch (item.kind) {
+      case "bed":
+        return { layer: "back", svg: drawBed(px, floorY + 2, hgt, isWide, night, item.label || "床") };
+      case "sofa":
+        return { layer: "back", svg: drawSofa(px, floorY + 2, hgt, night) };
+      case "rug":
+        return { layer: "back", svg: drawRug(item.pos === "right" ? rightEdge - 20 : (isWide ? 148 : 184), floorY, isWide, night) };
+      case "curtain":
+        return { layer: isFg ? "front" : "back", svg: drawCurtain(item.pos, isFg, item.blur, night) };
+      case "doorframe":
+        return { layer: isFg ? "front" : "back", svg: drawDoorframe(isFg || item.blur, night) };
+      case "window":
+        return { layer: "back", svg: drawWindow(px, night, spec) };
+      case "table_lamp":
+        return { layer: (isFg || isPortraitClose) ? "front" : "mid", svg: drawTableLamp(px, base, isPortraitClose, isFg, item.blur, night) };
+      case "floor_lamp":
+        return { layer: "back", svg: drawFloorLamp(px, floorY, night) };
+      case "nightstand":
+        return { layer: "back", svg: drawNightstand(px, floorY + 2, night) };
+      case "bookshelf":
+        return { layer: "back", svg: drawBookshelf(px, floorY + 2, night) };
+      case "bathtub":
+        return { layer: "back", svg: drawBathtub(px, floorY + 2, night) };
+      case "staircase":
+        return { layer: "back", svg: drawStaircase(px, floorY + 2, night) };
+      case "desk_table":
+        return { layer: "back", svg: drawDeskTable(px, floorY + 2, night) };
       case "motorcycle": {
         const bikeScale = isBg ? 0.68 : (isWide ? 1.02 : 0.88);
-        // 靠机车时让机车精准贴合人物右侧油箱位置
         const bx = (!isBg && spec.pose === "lean_bike") ? Math.min(315, centerX + 104) : px;
         const flip = item.pos === "left" || item.pos === "bg_left" || item.pos === "fg_left";
         return { layer: isBg ? "back" : "mid", svg: drawMotorcycle(bx, base, bikeScale, flip, item.label) };
@@ -533,15 +1022,6 @@
             <rect x="24" y="42" width="352" height="168" fill="none" stroke-width="2"/>
             ${[60, 110, 160, 210, 260, 310, 340].map(x => `<line x1="${x}" y1="42" x2="${x}" y2="210"/>`).join("")}
             <line x1="24" y1="98" x2="376" y2="98"/><line x1="24" y1="154" x2="376" y2="154"/>
-          </g>`,
-        };
-      case "window":
-        return {
-          layer: "back",
-          svg: `<g transform="translate(${px} 96)" opacity="0.72">
-            <rect x="-30" y="-44" width="60" height="88" rx="3" fill="#ffffff" stroke="#536b82" stroke-width="2"/>
-            <line x1="0" y1="-44" x2="0" y2="44" stroke="#536b82" stroke-width="1.6"/>
-            <line x1="-30" y1="0" x2="30" y2="0" stroke="#536b82" stroke-width="1.6"/>
           </g>`,
         };
       case "mirror":
@@ -611,7 +1091,7 @@
               `<line x1="${x}" y1="${y}" x2="${x - 10}" y2="${y + 24}"/>`).join("")}
           </g>`,
         };
-      case "lamp":
+      case "streetlamp":
         return {
           layer: "back",
           svg: `<g transform="translate(${px} ${floorY})">
@@ -625,9 +1105,20 @@
         const side = px >= 200 ? "R" : "L";
         const idx = ctx.customSlot[side] || 0;
         ctx.customSlot[side] = idx + 1;
-        const shiftX = idx * (side === "R" ? -74 : 74);
-        const shiftY = (idx % 2) * -22;
-        return { layer: isFg ? "front" : "back", svg: drawCustomPropMarker(px + shiftX, base + shiftY, item.label, night) };
+        const shiftX = idx * (side === "R" ? -64 : 64);
+        const shiftY = (idx % 2) * -18;
+        const cx = Math.max(46, Math.min(354, px + shiftX));
+        const by = base + shiftY;
+        // 第 3 层优先：AI 针对冷门/虚构道具输出的安全内联矢量
+        if (item.svg) {
+          return { layer: isFg ? "front" : "mid", svg: drawAiInlineSvgProp(cx, by, item.svg, item.label, { isFg, isBg, night }) };
+        }
+        // 第 2 层：自托管 450+ GitHub 开源矢量素材库（Fluent Emoji Flat MIT + MDI Apache-2.0）
+        const libIcon = (global.PropIcons && global.PropIcons.lookup) ? global.PropIcons.lookup(item.rawLabel || item.label, item.en) : null;
+        if (libIcon) {
+          return { layer: isFg ? "front" : "mid", svg: drawLibraryPropIcon(cx, by, libIcon, item.label, { isFg, isBg, night, blur: item.blur }) };
+        }
+        return { layer: isFg ? "front" : "back", svg: drawCustomPropMarker(cx, by, item.label, night) };
       }
     }
   }
@@ -778,6 +1269,49 @@
       case "v_sign":
         shL = [-11.5, -72]; elL = [-20, -61]; haL = [-14, -82];
         shR = [11.5, -72]; elR = [19, -58]; haR = [10, -49];
+        break;
+
+      case "sit_bed":
+        // 侧坐床沿：身体微后仰，一手撑床面，单腿曲起轻搭床沿，另一腿垂地
+        headY = -77; neckY = -66; shY = -61; waistY = -43; hipY = -33;
+        torsoTilt = -6;
+        shL = [-10.5, -61]; elL = [-19, -46]; haL = [-24, -33]; // 左手微后撑床面
+        shR = [10.5, -61]; elR = [17, -47]; haR = [11, -33];
+        hpL = [-5, -33]; knL = spec.legBent ? [-18, -36] : [-14, -22]; ftL = spec.legBent ? [-9, -18] : [-20, -2];
+        hpR = [5, -33]; knR = [14, -21]; ftR = [17, -2];
+        break;
+
+      case "sit_sofa":
+        headY = -77; neckY = -66; shY = -61; waistY = -43; hipY = -33;
+        torsoTilt = -4;
+        shL = [-10.5, -61]; elL = [-21, -50]; haL = [-26, -42];
+        shR = [10.5, -61]; elR = [18, -47]; haR = [10, -34];
+        hpL = [-5, -33]; knL = [-15, -22]; ftL = [-21, -2];
+        hpR = [5, -33]; knR = [11, -22]; ftR = [14, -2];
+        break;
+
+      case "touch_curtain":
+        // 窗边撩帘：身体微侧回眸，一手抬起轻触前景窗帘
+        torsoTilt = 3;
+        shL = [-10.5, -72]; elL = [-24, -64]; haL = [-34, -74];
+        shR = [10.5, -72]; elR = [15, -56]; haR = [12, -41];
+        hpL = [-5.8, -45]; knL = [-8, -23]; ftL = [-10, -2];
+        hpR = [5.8, -45]; knR = [8, -23]; ftR = [11, -2];
+        break;
+
+      case "walk_toward":
+        // 迎面缓步走向镜头：自然摆臂、前后迈步、眼神锁定镜头
+        torsoTilt = 1.5;
+        shL = [-11, -72]; elL = [-19, -56]; haL = [-16, -40];
+        shR = [11, -72]; elR = [18, -57]; haR = [22, -44];
+        hpL = [-5.5, -45]; knL = [-10, -23]; ftL = [-14, -4];
+        hpR = [5.5, -45]; knR = [10, -22]; ftR = [13, -1];
+        break;
+
+      case "touch_hair":
+        // 特写轻触发梢：单手优雅抬起靠近发尾与侧脸
+        shL = [-11.5, -72]; elL = [-16, -56]; haL = [-13, -41];
+        shR = [11.5, -72]; elR = [22, -60]; haR = [12, -79];
         break;
 
       case "sit_chair":
@@ -988,9 +1522,10 @@
 
     const tiltDeg = (spec.headTilt || 0) * mirror;
     const lookDx = spec.lookSide === "right" ? headRx * 0.16 * mirror : 0;
+    const lookDy = spec.lookDown ? headRy * 0.14 : 0;
     let faceSvg = "";
     if (!backView) {
-      const eyeY = hy + headRy * 0.08;
+      const eyeY = hy + headRy * 0.08 + lookDy;
       const eyeGap = headRx * 0.38;
       const eyeR = Math.max(1.3, headRx * 0.16);
       const browY = eyeY - headRy * 0.24;
@@ -1078,7 +1613,7 @@
       propSvg = drawHeldProp(heldProp.type, hp[0], hp[1], ang, u, col);
     }
 
-    const handOverHead = pose === "hat_tip" || pose === "chin_rest" || pose === "v_sign" || pose === "guard";
+    const handOverHead = pose === "hat_tip" || pose === "chin_rest" || pose === "v_sign" || pose === "guard" || pose === "touch_hair" || pose === "touch_curtain";
     const legsSvg = drawLimb(pLegL[0], pLegL[1], pLegL[2], wUpperLeg, wLowerLeg, light, dark, "footL")
       + drawLimb(pLegR[0], pLegR[1], pLegR[2], wUpperLeg, wLowerLeg, light, dark, "footR");
     const armLSvg = drawLimb(pArmL[0], pArmL[1], pArmL[2], wUpperArm, wLowerArm, "#ffe6cb", dark, handEndL);
@@ -1148,21 +1683,23 @@
 
     const size = shot.shot_size || "";
     const isPortraitClose = size === "特写" || size === "近景";
+    const isOverheadBed = spec.pose === "lie_bed";
     let hgt = 160, baseY = 218, floorY = 214;
-    if (size === "特写") { hgt = 310; baseY = 385; floorY = 999; }
+    if (isOverheadBed) { hgt = 150; baseY = 218; floorY = 999; }
+    else if (size === "特写") { hgt = 310; baseY = 385; floorY = 999; }
     else if (size === "近景") { hgt = 250; baseY = 320; floorY = 999; }
     else if (size === "半身") { hgt = 205; baseY = 282; floorY = 218; }
     else if (size === "中景") {
-      if (spec.pose === "sit_chair") { hgt = 172; baseY = 218; floorY = 214; }
+      if (spec.pose === "sit_chair" || spec.pose === "sit_bed" || spec.pose === "sit_sofa") { hgt = 172; baseY = 218; floorY = 214; }
       else { hgt = 182; baseY = 248; floorY = 216; }
     }
     else if (size === "全景") { hgt = 136; baseY = 214; floorY = 210; }
     else if (size === "全身") { hgt = spec.pose === "jump" ? 148 : 160; baseY = 218; floorY = 214; }
     else if (spec.pose === "jump") { hgt = 148; baseY = 218; floorY = 214; }
-    if (spec.lowAngle && !isPortraitClose) { floorY += 6; baseY += 2; }
+    if (spec.lowAngle && !isPortraitClose && !isOverheadBed) { floorY += 6; baseY += 2; }
     if (spec.pose === "fist_closeup") { baseY = 350; hgt = 278; } // 为前景拳头留出下三分之一空间
 
-    const sceneItems = resolveSceneProps(shot, plan, isPortraitClose);
+    const sceneItems = resolveSceneProps(shot, plan, isPortraitClose, spec);
 
     // 柔焦虚化光斑
     let bgDeco = "";
@@ -1175,11 +1712,13 @@
         <circle cx="88" cy="186" r="18" fill="#ffd97d" opacity="0.16"/>`;
     }
 
+    const hasFgFrame = sceneItems.some(it => it.kind === "doorframe" && (it.pos.startsWith("fg_") || it.blur));
+    const ahX = hasFgFrame ? 58 : 22;
     let angleHint = "";
     if (spec.lowAngle) {
-      angleHint = `<g opacity="0.72"><path d="M22 204 L22 184 M17 190 L22 184 L27 190" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">仰拍</text></g>`;
+      angleHint = `<g opacity="0.76"><path d="M${ahX} 204 L${ahX} 184 M${ahX - 5} 190 L${ahX} 184 L${ahX + 5} 190" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="${ahX + 10}" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">仰拍</text></g>`;
     } else if (spec.highAngle) {
-      angleHint = `<g opacity="0.72"><path d="M22 184 L22 204 M17 198 L22 204 L27 198" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="32" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">俯拍</text></g>`;
+      angleHint = `<g opacity="0.76"><path d="M${ahX} 184 L${ahX} 204 M${ahX - 5} 198 L${ahX} 204 L${ahX + 5} 198" fill="none" stroke="${night ? "#9fd8a8" : "#2f7d57"}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><text x="${ahX + 10}" y="198" font-size="9.5" fill="${night ? "#b9d7f5" : "#4a6278"}">俯拍</text></g>`;
     }
 
     const isSingle = rawPose === "single" || chars.length <= 1
@@ -1196,19 +1735,23 @@
     let centerX = Math.max(minX, Math.min(maxX, 200 + spec.xOffset));
     if (spec.pose === "lean_bike" && spec.xOffset === 0) centerX = aspect === "16:9" ? 156 : 162;
 
-    // 渲染所有自动识别 / AI 生成 / 方案道具关联的场景图例
-    const propCtx = { floorY: Math.min(218, floorY), aspect, night, spec, centerX, customSlot: { L: 0, R: 0 } };
+    // 渲染所有自动识别 / AI 生成 / 开源矢量库 / 方案道具关联的场景图例
+    const propCtx = { floorY: Math.min(218, floorY), aspect, night, spec, centerX, hgt, isPortraitClose, customSlot: { L: 0, R: 0 } };
     sceneItems.forEach(item => {
+      if (isOverheadBed && ["rug", "bed", "desk_table", "chair", "neon", "window", "doorframe", "bookshelf", "clock"].includes(item.kind)) return;
       const rendered = renderScenePropItem(item, propCtx);
       if (rendered.layer === "front") propsFront += rendered.svg;
       else if (rendered.layer === "mid") propsMid += rendered.svg;
       else propsBack += rendered.svg;
     });
 
+    if (isOverheadBed) {
+      propsBack = drawOverheadBed(night) + propsBack;
+    }
     if (spec.pose === "vault") {
       propsBack += `<rect x="132" y="166" width="136" height="48" rx="5" fill="#c96f4a" stroke="#7d3e24" stroke-width="1.4"/><rect x="132" y="166" width="136" height="11" rx="3" fill="#e5956a"/>`;
     }
-    if (spec.hasDesk && !isPortraitClose) {
+    if (spec.hasDesk && !isPortraitClose && !isOverheadBed) {
       propsFront += `<rect x="92" y="176" width="216" height="11" rx="3" fill="#9a744e" stroke="#5e4328" stroke-width="1.2"/><rect x="108" y="187" width="9" height="32" fill="#7d5c3b"/><rect x="283" y="187" width="9" height="32" fill="#7d5c3b"/>`;
     }
     if (spec.pose === "signal") {
@@ -1223,16 +1766,25 @@
     }
 
     if (isSingle) {
-      if (spec.pose === "sit_chair" && !isPortraitClose) {
-        propsBack += drawFoldingChair(centerX, baseY, hgt);
-      }
       const name = chars[0] || "角色";
-      figs += drawMannequin(centerX, baseY, hgt, {
-        colorIdx: 0, hair: "long", spec, showHalo, hideShadow: isPortraitClose,
-      });
-      if (spec.pose === "fist_closeup") {
-        const fx = /右下/.test(shot.composition || "") ? 248 : 158;
-        propsFront += drawForegroundFist(fx, 188, 1.05, CHAR_DARK[0]);
+      if (isOverheadBed) {
+        figs += drawLyingMannequin(200, 126, { colorIdx: 0, spec });
+      } else {
+        if (spec.pose === "sit_bed" && !isPortraitClose) {
+          const bedCx = /左/.test(shot.composition || "") ? Math.max(132, centerX - 24) : centerX;
+          propsBack += drawBed(bedCx, baseY, hgt, aspect === "16:9", night, "床");
+        } else if (spec.pose === "sit_sofa" && !isPortraitClose) {
+          propsBack += drawSofa(centerX, baseY, hgt, night);
+        } else if (spec.pose === "sit_chair" && !isPortraitClose) {
+          propsBack += drawFoldingChair(centerX, baseY, hgt);
+        }
+        figs += drawMannequin(centerX, baseY, hgt, {
+          colorIdx: 0, hair: "long", spec, showHalo, hideShadow: isPortraitClose || spec.pose === "sit_bed",
+        });
+        if (spec.pose === "fist_closeup") {
+          const fx = /右下/.test(shot.composition || "") ? 248 : 158;
+          propsFront += drawForegroundFist(fx, 188, 1.05, CHAR_DARK[0]);
+        }
       }
       bottomLabel = compactName(name, 22);
     } else if (chars.length >= 3 && spec.pose !== "backtoback") {

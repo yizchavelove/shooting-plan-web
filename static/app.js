@@ -19,9 +19,10 @@ let shotViewPref = {}; // shotId -> "svg" | "img"
 const POSE_OPTS = [
   ["duo", "双人站立"], ["single", "单人"], ["stand", "对称站立/敬礼"],
   ["reach", "伸手递物"], ["desk", "桌边互动"], ["walkaway", "背影走远"],
-  ["vault", "跳箱/高台"], ["jump", "跳跃动态"], ["stretch", "拉伸互动"],
-  ["sit", "坐地休息"], ["cheer", "举手庆祝"], ["signal", "信号灯/地标"],
-  ["run", "奔跑跟拍"], ["sleep", "趴桌/夜班"], ["backtoback", "背靠背"],
+  ["walk_toward", "迎面走向镜头"], ["vault", "跳箱/高台"], ["jump", "跳跃动态"],
+  ["stretch", "拉伸互动"], ["sit", "坐姿/座椅"], ["sit_bed", "坐床沿"],
+  ["lie_bed", "俯拍/仰躺床面"], ["touch_curtain", "窗边撩帘"], ["cheer", "举手庆祝"],
+  ["signal", "信号灯/地标"], ["run", "奔跑跟拍"], ["sleep", "趴桌/夜班"], ["backtoback", "背靠背"],
 ];
 const LIGHTING_OPTS = [
   ["restore", "经典影棚柔光"], ["sweet", "日系高调通透"],
@@ -1674,6 +1675,10 @@ function shotForm(sh, setId) {
   $("#fsave").addEventListener("click", async () => {
     const sidVal = $("#s_set").value;
     const posMap = { "左": "left", "右": "right", "中": "center", "后右": "bg_right", "后左": "bg_left", "背景": "bg_top", "前景左": "fg_left", "前景右": "fg_right" };
+    const prevPropMeta = {};
+    (Array.isArray(sh?.scene_props) ? sh.scene_props : []).forEach(it => {
+      if (it && typeof it === "object" && it.name) prevPropMeta[String(it.name).trim()] = it;
+    });
     const sceneProps = ($("#s_sprops") ? $("#s_sprops").value : "").split(/[,，、\n]/).map(tok => {
       const s = tok.trim();
       if (!s) return null;
@@ -1682,8 +1687,12 @@ function shotForm(sh, setId) {
       if (!name) return null;
       const pKey = (pRaw || "").trim();
       const pos = posMap[pKey] || (/^(left|right|center|bg_right|bg_left|bg_top|fg_left|fg_right)$/.test(pKey) ? pKey : "");
-      return pos ? { name, pos } : { name };
-    }).filter(Boolean).slice(0, 5);
+      const obj = pos ? { name, pos } : { name };
+      const old = prevPropMeta[name];
+      if (old && old.en) obj.en = old.en;
+      if (old && old.svg) obj.svg = old.svg;
+      return obj;
+    }).filter(Boolean).slice(0, 6);
     const body = {
       title: $("#s_title").value, focal: $("#s_focal").value, camera: $("#s_camera").value,
       camera_params: $("#s_params").value, shot_size: $("#s_size").value,
