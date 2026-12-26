@@ -1757,9 +1757,12 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return self.send_json({"error": "请至少填一个角色"}, 400)
         styles = clean_list(data.get("styles"), 8)
-        free_style = clean_str(data.get("style_free"), 60)
-        if free_style and free_style not in styles:
-            styles.append(free_style)
+        free_style_raw = clean_str(data.get("style_free"), 120)
+        if free_style_raw:
+            for fs in re.split(r"[,，、/／\n]+", free_style_raw):
+                fs = fs.strip()[:40]
+                if fs and fs not in styles:
+                    styles.append(fs)
         if not styles:
             styles = ["还原"]
         form = {
@@ -1786,23 +1789,107 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"error": f"今天的 AI 生成次数已达上限（{AI_DAILY_LIMIT} 次/天），明天再来。",
                  "code": "daily_limit"}, 429)
+        req_t0 = time.monotonic()
+        set_cnt = len(form["styles"])
+        first_max_tokens = 20480 if set_cnt >= 4 else (16384 if set_cnt == 3 else 12288)
+        all_usages = []
+        auto_added_sets = 0
+        auto_added_shots = 0
+        warnings = []
         usage = None
         try:
             text, usage = byok.call_model_with_usage(
                 provider, base_url, model, api_key,
-                byok.build_prompt(form), timeout=120)
+                byok.build_prompt(form), max_tokens=first_max_tokens, timeout=120)
             self._record_ai_tokens(user["id"], today, usage)
+            all_usages.append(usage)
             parsed = byok.extract_json(text, finish_reason=usage.get("finish_reason", ""), usage=usage)
             plan = byok.clean_generated_plan(parsed, form)
         except AIError as e:
             self._refund_ai_quota(user["id"], today)
             return self.send_json({"error": e.message, "code": e.code, "usage": usage}, e.status)
+
+        # 若首轮触及模型输出上限导致最后一套分镜截断不足 4 镜，先自动补齐该套剩余分镜
+        target_shots = 4 if set_cnt >= 4 else 5
+        was_truncated = str(usage.get("finish_reason", "")).lower() in ("length", "max_tokens")
+        if was_truncated and plan["sets"] and len(plan["sets"][-1]["shots"]) < 4 and (time.monotonic() - req_t0) < 115:
+            last_set = plan["sets"][-1]
+            need_sh = max(1, target_shots - len(last_set["shots"]))
+            try:
+                ex_prompt = byok.build_expand_shots_prompt(
+                    plan, last_set, last_set["shots"], count=need_sh, extra=form["extra"])
+                ex_text, ex_usage = byok.call_model_with_usage(
+                    provider, base_url, model, api_key, ex_prompt, max_tokens=8192, timeout=60)
+                self._record_ai_tokens(user["id"], today, ex_usage)
+                all_usages.append(ex_usage)
+                ex_parsed = byok.extract_json(ex_text, finish_reason=ex_usage.get("finish_reason", ""), usage=ex_usage)
+                def_pose = "duo" if len(plan["characters"]) > 1 else "single"
+                extra_shots = byok.clean_generated_shots(ex_parsed.get("shots"), default_pose=def_pose, limit=need_sh)
+                if extra_shots:
+                    last_set["shots"].extend(extra_shots)
+                    last_set["duration_min"] = sum(int(sh.get("duration_min") or 10) for sh in last_set["shots"])
+                    auto_added_shots += len(extra_shots)
+            except AIError:
+                pass
+
+        # 若模型漏掉部分勾选的风格（如因 8192 输出上限被截断），自动按套续写补齐，绝不少套
+        missing_styles = byok.find_missing_styles(form["styles"], plan["sets"])
+        exist_prop_names = {str(pr.get("name", "")).strip().lower() for pr in plan.get("props") or []}
+        for m_style in missing_styles:
+            if (time.monotonic() - req_t0) >= 135:
+                warnings.append(f"剩余套系「{m_style}」因总耗时较长暂未自动补完，可在方案中点击「✨ AI 生成新一套」继续补齐。")
+                break
+            add_req = {
+                "style": m_style,
+                "costume": form["costumes"],
+                "lighting_hint": "",
+                "shot_count": target_shots,
+                "extra": form["extra"],
+            }
+            try:
+                sub_prompt = byok.build_add_set_prompt(plan, add_req)
+                sub_text, sub_usage = byok.call_model_with_usage(
+                    provider, base_url, model, api_key, sub_prompt, max_tokens=8192, timeout=65)
+                self._record_ai_tokens(user["id"], today, sub_usage)
+                all_usages.append(sub_usage)
+                sub_parsed = byok.extract_json(sub_text, finish_reason=sub_usage.get("finish_reason", ""), usage=sub_usage)
+                new_set = byok.clean_generated_set(sub_parsed, plan, add_req)
+                plan["sets"].append({
+                    "name": new_set["name"],
+                    "lighting_type": new_set["lighting_type"],
+                    "lighting_desc": new_set["lighting_desc"],
+                    "duration_min": new_set["duration_min"],
+                    "shots": new_set["shots"],
+                })
+                for pr in new_set.get("props") or []:
+                    pk = str(pr.get("name", "")).strip().lower()
+                    if pk and pk not in exist_prop_names:
+                        exist_prop_names.add(pk)
+                        plan["props"].append({
+                            "name": pr["name"],
+                            "category": pr.get("category", "必备"),
+                            "style_tag": clean_str(new_set["name"], 60),
+                        })
+                auto_added_sets += 1
+            except AIError as sub_e:
+                warnings.append(f"自动补全「{m_style}」套系失败（{sub_e.message}），可在方案中点「✨ AI 生成新一套」补齐。")
+
+        combined_usage = byok.merge_usage_summaries(
+            all_usages, auto_added_sets=auto_added_sets, auto_added_shots=auto_added_shots)
         conn = db()
         plan_id = insert_full_plan(conn, user["id"], plan)
         conn.commit()
         d = plan_detail(conn, plan_id, user["id"])
         conn.close()
-        return self.send_json({"plan": d, "usage": usage}, 201)
+        return self.send_json({
+            "plan": d,
+            "usage": combined_usage,
+            "requested_sets": set_cnt,
+            "generated_sets": len(d["sets"]),
+            "auto_completed_sets": auto_added_sets,
+            "auto_topped_shots": auto_added_shots,
+            "warnings": warnings,
+        }, 201)
 
     def api_ai_expand_shots(self, plan_id, set_id):
         data = self.read_json() or {}

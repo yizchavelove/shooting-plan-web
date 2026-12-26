@@ -679,7 +679,64 @@ def format_usage_brief(usage):
     parts[0] += "）"
     if usage.get("cost_text"):
         parts.append(usage["cost_text"])
+    calls = int(usage.get("calls") or 1)
+    if calls > 1:
+        parts.append(f"含自动补全共 {calls} 次调用")
     return " · ".join(parts)
+
+
+def merge_usage_summaries(usages, auto_added_sets=0, auto_added_shots=0):
+    valid = [u for u in (usages or []) if isinstance(u, dict)]
+    if not valid:
+        return None
+    if len(valid) == 1 and not auto_added_sets and not auto_added_shots:
+        out = dict(valid[0])
+        out.setdefault("calls", 1)
+        return out
+    first = valid[0]
+    provider = first.get("provider", "")
+    model = first.get("model", "")
+    in_tok = sum(int(u.get("input_tokens") or 0) for u in valid)
+    out_tok = sum(int(u.get("output_tokens") or 0) for u in valid)
+    cached_tok = sum(int(u.get("cached_tokens") or 0) for u in valid)
+    reason_tok = sum(int(u.get("reasoning_tokens") or 0) for u in valid)
+    total_tok = sum(int(u.get("total_tokens") or 0) for u in valid) or (in_tok + out_tok)
+    elapsed_ms = sum(int(u.get("elapsed_ms") or 0) for u in valid)
+    raw = {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cached_tokens": cached_tok,
+        "reasoning_tokens": reason_tok,
+        "total_tokens": total_tok,
+        "exact_usd": None,
+    }
+    if all(u.get("price_known") and u.get("currency") == "USD" and u.get("estimated_cost") is not None for u in valid):
+        raw["exact_usd"] = sum(float(u["estimated_cost"]) for u in valid)
+    merged = build_usage_summary(
+        provider, model, raw,
+        finish_reason=valid[-1].get("finish_reason", ""),
+        elapsed_ms=elapsed_ms,
+    )
+    merged["calls"] = len(valid)
+    if auto_added_sets:
+        merged["auto_completed_sets"] = int(auto_added_sets)
+    if auto_added_shots:
+        merged["auto_topped_shots"] = int(auto_added_shots)
+    return merged
+
+
+def _parse_max_tokens_cap(detail, cur_max):
+    m = re.search(
+        r"\[1,\s*(\d+)\]|<=\s*(\d+)|exceed\s+(\d+)|maximum(?:\s+is)?\s+(\d+)|at most\s+(\d+)",
+        detail or "",
+    )
+    if m:
+        for g in m.groups():
+            if g:
+                cap = int(g)
+                if 2048 <= cap < cur_max:
+                    return cap
+    return 8192 if cur_max > 8192 else 4096
 
 
 def call_model_with_usage(provider, base_url, model, api_key, prompt, max_tokens=12288,
@@ -689,31 +746,49 @@ def call_model_with_usage(provider, base_url, model, api_key, prompt, max_tokens
     t0 = time.monotonic()
 
     if provider == "gemini":
-        url, headers, payload = build_gemini_request(
-            base_url, model, api_key, prompt, max_tokens)
-        data = _http_json(url, headers, payload, api_key, timeout)
-        usage = build_usage_summary(
-            provider, model, _extract_usage(provider, data),
-            _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
-        return _extract_text(provider, data), usage
+        cur_max = max_tokens
+        for _ in range(2):
+            url, headers, payload = build_gemini_request(
+                base_url, model, api_key, prompt, cur_max)
+            try:
+                data = _http_json(url, headers, payload, api_key, timeout)
+                usage = build_usage_summary(
+                    provider, model, _extract_usage(provider, data),
+                    _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
+                return _extract_text(provider, data), usage
+            except AIError as e:
+                detail = (getattr(e, "detail", "") or "").lower()
+                if getattr(e, "http_status", None) == 400 and "maxoutputtokens" in detail and cur_max > 8192:
+                    cur_max = 8192
+                    continue
+                raise
 
     if provider == "anthropic":
-        url, headers, payload = build_anthropic_request(
-            base_url, model, api_key, prompt, min(max_tokens, 8192))
-        data = _http_json(url, headers, payload, api_key, timeout)
-        usage = build_usage_summary(
-            provider, model, _extract_usage(provider, data),
-            _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
-        return _extract_text(provider, data), usage
+        cur_max = min(max_tokens, 16384)
+        for _ in range(2):
+            url, headers, payload = build_anthropic_request(
+                base_url, model, api_key, prompt, cur_max)
+            try:
+                data = _http_json(url, headers, payload, api_key, timeout)
+                usage = build_usage_summary(
+                    provider, model, _extract_usage(provider, data),
+                    _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
+                return _extract_text(provider, data), usage
+            except AIError as e:
+                detail = (getattr(e, "detail", "") or "").lower()
+                if getattr(e, "http_status", None) == 400 and "max_tokens" in detail and cur_max > 8192:
+                    cur_max = _parse_max_tokens_cap(detail, cur_max)
+                    continue
+                raise
 
     # OpenAI 及所有 OpenAI 兼容平台（DeepSeek/硅基流动/百炼/Kimi/智谱/火山方舟/OpenRouter/中转）
     is_reasoning = _is_openai_reasoning_model(model)
     use_comp_tok = is_reasoning and provider == "openai"
     inc_temp = not is_reasoning
     json_mode = True
-    cur_max = min(max_tokens, 8192) if provider in ("deepseek", "zhipu", "siliconflow") else max_tokens
+    cur_max = max_tokens
 
-    for _ in range(5):
+    for _ in range(6):
         url, headers, payload = build_openai_request(
             base_url, model, api_key, prompt,
             json_mode=json_mode, max_tokens=cur_max,
@@ -733,9 +808,13 @@ def call_model_with_usage(provider, base_url, model, api_key, prompt, max_tokens
             detail = (getattr(e, "detail", "") or "").lower()
             retried = False
             if ("max_tokens" in detail or "max_completion_tokens" in detail) and any(
-                k in detail for k in ("range", "limit", "exceed", "maximum", "valid", "must be", "less than", "<=", "invalid")
+                k in detail for k in (
+                    "range", "limit", "exceed", "maximum", "valid", "must be",
+                    "less than", "<=", "invalid", "between", "large", "upper",
+                    "8192", "4096", "16384",
+                )
             ) and cur_max > 4096:
-                cur_max = 8192 if cur_max > 8192 else 4096
+                cur_max = _parse_max_tokens_cap(detail, cur_max)
                 retried = True
             elif ("max_completion_tokens" in detail or "max_tokens" in detail) and not use_comp_tok:
                 use_comp_tok = True
@@ -805,8 +884,38 @@ def list_models(provider, base_url, api_key, timeout=20):
 
 
 # ---------- 提示词 ----------
+def find_missing_styles(requested_styles, generated_sets):
+    """比对用户勾选的风格列表与已生成套系，返回缺失的风格列表（保留勾选顺序）。"""
+    req = [str(x).strip() for x in (requested_styles or []) if str(x).strip()]
+    sets = generated_sets or []
+    need_count = max(0, len(req) - len(sets))
+    if need_count == 0:
+        return []
+    norm = lambda s: re.sub(r"[\s·•\-—_()（）\[\]【】：:、,/／]+", "", str(s or "").lower())
+    used = set()
+    missing = []
+    for st in req:
+        st_n = norm(st)
+        matched = None
+        for i, s in enumerate(sets):
+            if i in used:
+                continue
+            sn = norm(s.get("name"))
+            if st_n and (st_n in sn or (len(st_n) >= 2 and any(st_n[j:j+2] in sn for j in range(len(st_n) - 1)) and st_n[:2] in sn)):
+                matched = i
+                break
+        if matched is not None:
+            used.add(matched)
+        else:
+            missing.append(st)
+    return missing[:need_count]
+
+
 def build_prompt(form):
     styles = form.get("styles") or ["还原"]
+    set_count = len(styles)
+    set_plan_line = "、".join(f"第{i + 1}套「{st}」" for i, st in enumerate(styles))
+    shots_per_set = "4-5 张" if set_count <= 3 else "4 张"
     schema = {
         "title": "方案标题",
         "work": "作品名",
@@ -820,6 +929,13 @@ def build_prompt(form):
         "order_desc": "拍摄顺序（分步含建议时长）",
         "pitfalls": "避坑清单（每行一条）",
         "notes": "补充备注（换装衔接、备用方案、现场协同要点等）",
+        "props": [{"name": "道具名", "category": "必备或加分", "style": "所属风格名（与对应套系风格一致，跨套共用填 通用）"}],
+        "ref_gallery": [{
+            "platform": "官方人设图|小红书|抖音|B站|微博 之一",
+            "title": "参考图主题（如 官方全身立绘与服装细节 / 影棚高赞光影构图）",
+            "note": "供摄影师重点观察的服装配饰、发色、表情或机位要点",
+            "search_kw": "去该平台搜参考图的精准关键词（作品+角色+风格）",
+        }],
         "sets": [{
             "name": "第一套 · 风格名（服装）",
             "lighting_type": "|".join(LIGHTING_TYPES) + " 之一",
@@ -840,13 +956,6 @@ def build_prompt(form):
                 "scene_props": [{"name": "本镜入画的场景/氛围道具(如 机车/烟雾/光束/折叠椅/道具名)", "pos": "left|right|center|bg_right|bg_left|fg_left|fg_right"}],
             }],
         }],
-        "props": [{"name": "道具名", "category": "必备或加分", "style": "所属风格名（与对应套系风格一致，跨套共用填 通用）"}],
-        "ref_gallery": [{
-            "platform": "官方人设图|小红书|抖音|B站|微博 之一",
-            "title": "参考图主题（如 官方全身立绘与服装细节 / 影棚高赞光影构图）",
-            "note": "供摄影师重点观察的服装配饰、发色、表情或机位要点",
-            "search_kw": "去该平台搜参考图的精准关键词（作品+角色+风格）",
-        }],
     }
     lines = [
         "请为下面的角色拍摄需求策划一套完整的 cosplay 拍摄方案。",
@@ -855,7 +964,7 @@ def build_prompt(form):
         f"- 作品：{form.get('work') or '（未填，按角色推断）'}",
         f"- 角色：{'、'.join(form.get('characters') or [])}",
         f"- 服装：{form.get('costumes') or '（未填，按角色标志性服装）'}",
-        f"- 想要的风格（每种风格各出一套）：{'、'.join(styles)}",
+        f"- 想要的风格（共 {set_count} 套，每种风格必须各出一套）：{set_plan_line}",
         f"- 拍摄地点/场地：{form.get('location') or '影棚/白棚可自搭'}",
         f"- 模特人数：{form.get('model_count') or '单模特'}",
         f"- 模特经验：{form.get('experience') or '有经验'}",
@@ -870,8 +979,10 @@ def build_prompt(form):
         "【策划要求】",
         "1. 选景要具体到布景布置（背景、地面、家具、前景），优先一景多用、省搭建时间；"
         "不要安排危险或违法的外景（如真实铁轨）。",
-        "2. 每种风格一套（sets 里每套对应一种风格），每套 4-5 张分镜，涵盖全景/半身/特写节奏；"
-        "每张写清景别、画幅、焦段、机位、曝光参考参数、构图、模特姿势、引导词和预计耗时（分钟）。",
+        f"2. 严格按用户勾选的 {set_count} 种风格生成对应 {set_count} 套（sets 数组长度必须严格等于 {set_count}，依次对应 {set_plan_line}，一套都不能漏！）。"
+        f"每套 {shots_per_set} 分镜，涵盖全景/半身/特写节奏；"
+        "每张写清景别、画幅、焦段、机位、曝光参考参数、构图、模特姿势、引导词和预计耗时（分钟）。"
+        + ("多套方案请控制每字段简洁干练、不写冗余套话，确保所有套系完整输出不被长度截断。" if set_count >= 3 else ""),
         "3. 打光要写清每盏灯的位置、方向、色温，贴合用户器材；没有的器材不要假设有。",
         "4. 道具清单分「必备/加分」，每项标明所属 style（对应套系风格名，多套共用填「通用」），只列能买到/借到/打印自制的。",
         "5. 多角色时写清角色区分要点与固定站位；单人角色请把 pose_type 优先设为 single 或对应动作。",
@@ -1422,7 +1533,7 @@ def clean_generated_plan(data, form):
     default_pose = "duo" if len(characters) > 1 else "single"
     sets = []
     raw_sets = data.get("sets") if isinstance(data.get("sets"), list) else []
-    for s in raw_sets[:6]:
+    for s in raw_sets[:8]:
         if not isinstance(s, dict):
             continue
         shots = clean_generated_shots(s.get("shots"), default_pose=default_pose, limit=8)

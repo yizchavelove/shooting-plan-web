@@ -87,7 +87,8 @@ function formatAiUsageShort(u) {
   const reason = u.reasoning_tokens ? `，含思考 ${Number(u.reasoning_tokens).toLocaleString()}` : "";
   const cost = u.cost_text ? ` · 费用 ${u.cost_text}` : "";
   const sec = u.elapsed_ms ? ` · ${(u.elapsed_ms / 1000).toFixed(1)}s` : "";
-  return `共 ${tot} tokens（输入 ${inp} / 输出 ${out}${reason}）${cost}${sec}`;
+  const calls = (u.calls && u.calls > 1) ? ` · 自动补全共 ${u.calls} 次调用` : "";
+  return `共 ${tot} tokens（输入 ${inp} / 输出 ${out}${reason}）${cost}${sec}${calls}`;
 }
 
 async function api(method, path, body) {
@@ -2216,7 +2217,10 @@ function aiGenerateForm() {
       if (!me) return;
       if ($("#g_go")) closeModal(true);
       const uShort = formatAiUsageShort(d.usage);
-      toast("✨ AI 拍摄方案已生成！" + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 6500);
+      const setCount = (d.plan && d.plan.sets) ? d.plan.sets.length : 0;
+      const autoTip = d.auto_completed_sets ? `（自动续写补全 ${d.auto_completed_sets} 套）` : "";
+      toast(`✨ AI 拍摄方案已生成（共 ${setCount} 套${autoTip}）！` + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 7000);
+      if (d.warnings && d.warnings.length) toast(d.warnings.join("；"), true, 7000);
       curPlan = d.plan;
       renderDetail();
     } catch (e) {
