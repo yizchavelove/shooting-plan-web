@@ -1,0 +1,16 @@
+services:
+  shooting-plan-web:
+    build: .
+    container_name: shooting-plan-web
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      COOKIE_SECURE: "${COOKIE_SECURE:-0}"
+      SESSION_DAYS: "30"
+      APP_SECRET: "${APP_SECRET:-}"
+      AI_DAILY_LIMIT: "${AI_DAILY_LIMIT:-30}"
+      ALLOW_PRIVATE_API: "${ALLOW_PRIVATE_API:-0}"
+      HTTPS_PROXY: "${HTTPS_PROXY:-}"
+    volumes:
+      - ./data:/data

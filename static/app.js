@@ -1,0 +1,1724 @@
+"use strict";
+
+const $ = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => (
+  { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+));
+
+let me = null;
+let plans = [];
+let characters = [];
+let statuses = ["筹备中", "已拍", "已出图", "搁置"];
+let stats = { plan_count: 0, prep_count: 0, shot_total: 0, shot_done: 0 };
+let curPlan = null;
+let readonlyMode = false;
+let filter = { q: "", character: "", status: "" };
+let shotViewPref = {}; // shotId -> "svg" | "img"
+
+const POSE_OPTS = [
+  ["duo", "双人站立"], ["single", "单人"], ["stand", "对称站立/敬礼"],
+  ["reach", "伸手递物"], ["desk", "桌边互动"], ["walkaway", "背影走远"],
+  ["vault", "跳箱/高台"], ["jump", "跳跃动态"], ["stretch", "拉伸互动"],
+  ["sit", "坐地休息"], ["cheer", "举手庆祝"], ["signal", "信号灯/地标"],
+  ["run", "奔跑跟拍"], ["sleep", "趴桌/夜班"], ["backtoback", "背靠背"],
+];
+const LIGHTING_OPTS = [
+  ["restore", "经典影棚柔光"], ["sweet", "日系高调通透"],
+  ["night", "暗调彩光/赛博"], ["rembrandt", "伦勃朗戏剧暗调"],
+  ["butterfly", "蝴蝶光人像"], ["outdoor", "外景自然光+反光板"],
+  ["generic", "通用三点布光"],
+];
+const SHOT_SIZE_OPTS = ["", "全景", "全身", "中景", "半身", "近景", "特写"];
+const ASPECT_OPTS = ["3:4", "4:3", "16:9", "9:16", "1:1"];
+
+/* ---------- 通用工具：Toast、API、主题、图片压缩 ---------- */
+function toast(msg, isErr = false) {
+  const box = $("#toasts");
+  const el = document.createElement("div");
+  el.className = "toast" + (isErr ? " err" : "");
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => {
+    el.style.opacity = "0";
+    el.style.transition = "opacity .25s ease";
+    setTimeout(() => el.remove(), 260);
+  }, 2600);
+}
+
+async function api(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const r = await fetch(path, opts);
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(d.error || ("请求失败 " + r.status));
+    e.code = d.code;
+    e.status = r.status;
+    throw e;
+  }
+  return d;
+}
+
+function initTheme() {
+  const saved = localStorage.getItem("spw_theme");
+  const preferDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+  const theme = saved || (preferDark ? "dark" : "light");
+  applyTheme(theme);
+}
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  localStorage.setItem("spw_theme", t);
+  const btn = $("#themeBtn");
+  if (btn) btn.textContent = t === "dark" ? "☀️" : "🌙";
+}
+
+function openLightbox(src) {
+  const lb = $("#lightbox");
+  lb.innerHTML = `<img src="${esc(src)}" alt="参考图预览">`;
+  lb.style.display = "flex";
+}
+$("#lightbox").addEventListener("click", () => {
+  $("#lightbox").style.display = "none";
+  $("#lightbox").innerHTML = "";
+});
+
+function compressImageFile(file, maxSide = 1280, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error("不支持的图片格式"));
+      img.onload = () => {
+        let w = img.width, h = img.height;
+        if (Math.max(w, h) > maxSide) {
+          const ratio = maxSide / Math.max(w, h);
+          w = Math.round(w * ratio);
+          h = Math.round(h * ratio);
+        }
+        const cv = document.createElement("canvas");
+        cv.width = w;
+        cv.height = h;
+        const ctx = cv.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(cv.toDataURL("image/jpeg", quality));
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function statusClass(st) {
+  if (st === "已拍" || st === "已出图") return "tag status-done";
+  if (st === "搁置") return "tag status-hold";
+  return "tag status";
+}
+
+function showNavButtons(loggedIn) {
+  const disp = loggedIn && !readonlyMode ? "" : "none";
+  $("#who").style.display = disp;
+  $("#logoutBtn").style.display = disp;
+  $("#exportBtn").style.display = disp;
+  $("#aiBtn").style.display = disp;
+  $("#apiBtn").style.display = disp;
+  if (loggedIn && me) $("#who").textContent = "👤 " + me.username;
+}
+
+/* ---------- 模态框 ---------- */
+function showModal(html, wide = false) {
+  $("#modal").innerHTML = `<div class="modal-bg"><div class="modal ${wide ? "wide" : ""}">${html}</div></div>`;
+  const bg = $(".modal-bg");
+  bg.addEventListener("click", e => { if (e.target === bg) closeModal(); });
+  $$("#modal [data-close-modal]").forEach(b => b.addEventListener("click", closeModal));
+}
+function closeModal() { $("#modal").innerHTML = ""; }
+
+const field = (label, id, val, ta, placeholder = "") => `<label for="${id}">${label}</label>` + (
+  ta
+    ? `<textarea id="${id}" placeholder="${esc(placeholder)}">${esc(val || "")}</textarea>`
+    : `<input id="${id}" value="${esc(val || "")}" placeholder="${esc(placeholder)}">`
+);
+
+/* ---------- 登录与注册 ---------- */
+function renderAuth(mode = "login") {
+  showNavButtons(false);
+  $("#app").innerHTML = `
+  <div class="auth-wrap">
+    <div class="auth-hero">
+      <h2>🎬 专为角色拍摄打造的策划工作台</h2>
+      <p style="opacity:.88;font-size:14px">融合分镜脚本、可拖拽 2D 布景/灯位图、参考图情绪板、团队只读分享与手机现场防熄屏提词。</p>
+      <ul class="auth-features">
+        <li><b>🗺 交互式 2D 布景 &amp; 灯位图</b>：直接拖拽柔光箱、闪光灯、RGB 管灯与机位，内置 6 套经典人像布光预设。</li>
+        <li><b>📱 现场模式 Pro</b>：逐镜大字提词、引导词高亮、防熄屏常亮、实时计时与一键查看灯位图。</li>
+        <li><b>✨ BYOK AI 方案策划</b>：支持 Gemini / DeepSeek / 硅基流动 / 百炼 / Kimi / OpenAI 兼容接口，Key 加密存库。</li>
+        <li><b>🔗 一键通告单 &amp; 分享</b>：生成只读链接发给 Coser/妆娘，或一键导出 A4 矢量拍摄方案 PDF。</li>
+      </ul>
+    </div>
+    <div class="card auth-card">
+      <h2>${mode === "login" ? "登录账号" : "邀请码注册"}</h2>
+      <p class="muted">每个账号的数据完全隔离存储。${mode === "register" ? "注册后可一键导入示例方案快速体验。" : ""}</p>
+      <label for="au">用户名</label>
+      <input id="au" autocomplete="username" placeholder="输入用户名">
+      <label for="ap">密码${mode === "register" ? "（至少 8 位）" : ""}</label>
+      <input id="ap" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" placeholder="输入密码">
+      ${mode === "register" ? '<label for="ai">邀请码</label><input id="ai" placeholder="XXXX-XXXX-XXXX" autocomplete="off">' : ""}
+      <div class="err" id="ae"></div>
+      <button class="primary" style="width:100%;padding:11px;margin-top:6px" id="ago" type="button">
+        ${mode === "login" ? "登录进入" : "注册并进入"}
+      </button>
+      <p class="muted" style="text-align:center;margin-top:12px">
+        ${mode === "login" ? '还没有账号？<a href="#" id="aswitch">使用邀请码注册</a>' : '已有账号？<a href="#" id="aswitch">返回登录</a>'}
+      </p>
+    </div>
+  </div>`;
+
+  $("#aswitch").addEventListener("click", e => {
+    e.preventDefault();
+    renderAuth(mode === "login" ? "register" : "login");
+  });
+  const submit = async () => {
+    const btn = $("#ago");
+    btn.disabled = true;
+    $("#ae").textContent = "";
+    try {
+      const d = await api("POST", mode === "login" ? "/api/login" : "/api/register", {
+        username: $("#au").value.trim(),
+        password: $("#ap").value,
+        invite_code: mode === "register" ? $("#ai").value.trim() : "",
+      });
+      me = d.user;
+      toast(mode === "login" ? `欢迎回来，${me.username}` : "注册成功！");
+      await loadPlans();
+    } catch (e) {
+      $("#ae").textContent = e.message;
+      btn.disabled = false;
+    }
+  };
+  $("#ago").addEventListener("click", submit);
+  $("#ap").addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
+  if ($("#ai")) $("#ai").addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
+}
+
+/* ---------- 方案列表仪表盘 ---------- */
+async function loadPlans() {
+  readonlyMode = false;
+  curPlan = null;
+  const qs = new URLSearchParams(filter).toString();
+  const d = await api("GET", "/api/plans?" + qs);
+  plans = d.plans;
+  characters = d.characters;
+  statuses = d.statuses;
+  stats = d.stats || stats;
+  renderList();
+}
+
+function renderList() {
+  showNavButtons(true);
+  const pctAll = stats.shot_total ? Math.round(stats.shot_done / stats.shot_total * 100) : 0;
+  const chips = ["", ...characters].map(c =>
+    `<button class="chip ${filter.character === c ? "on" : ""}" type="button" data-char="${esc(c)}">${c ? esc(c) : "全部角色"}</button>`
+  ).join("");
+
+  $("#app").innerHTML = `
+  <div class="kpi-bar">
+    <div class="kpi"><div class="kl">方案总数</div><div class="kv-num">${stats.plan_count}</div></div>
+    <div class="kpi"><div class="kl">筹备中</div><div class="kv-num">${stats.prep_count}</div></div>
+    <div class="kpi"><div class="kl">已拍分镜</div><div class="kv-num">${stats.shot_done} / ${stats.shot_total}</div></div>
+    <div class="kpi"><div class="kl">整体完成度</div><div class="kv-num">${pctAll}%</div></div>
+  </div>
+
+  <div class="filters">
+    <input id="fq" placeholder="搜索标题 / 作品 / 角色 / 场地 / 标签…" value="${esc(filter.q)}" style="flex:1;min-width:190px">
+    <select id="fstatus">
+      <option value="">全部状态</option>
+      ${statuses.map(s => `<option value="${esc(s)}" ${filter.status === s ? "selected" : ""}>${esc(s)}</option>`).join("")}
+    </select>
+    <button class="mint" id="aiGen2" type="button">✨ AI 生成方案</button>
+    <button class="primary" id="newPlan" type="button">＋ 新建方案</button>
+    <button id="seedBtn" type="button" title="加载一份完整的碧蓝档案示例方案模板用于参考">📘 加载示例模板</button>
+  </div>
+  ${characters.length ? `<div class="filters"><span class="muted">按角色筛选：</span>${chips}</div>` : ""}
+
+  ${plans.length ? `<div class="grid">${plans.map(p => {
+    const pct = p.shot_total ? Math.round(p.shot_done / p.shot_total * 100) : 0;
+    return `<div class="card plan-card" data-plan-id="${p.id}">
+      <div class="row">
+        <b style="font-size:16.5px;flex:1">${esc(p.title)}</b>
+        <span class="${statusClass(p.status)}">${esc(p.status)}</span>
+      </div>
+      <div class="muted">
+        ${esc(p.work || "未填作品")}${p.costumes ? " · " + esc(p.costumes) : ""}
+      </div>
+      ${(p.shoot_date || p.location) ? `<div class="muted">📅 ${esc(p.shoot_date || "待定日期")}${p.location ? " · 📍 " + esc(p.location) : ""}</div>` : ""}
+      <div>
+        ${p.characters.map(c => `<span class="tag char">${esc(c)}</span>`).join("")}
+        ${p.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}
+        ${p.share_token ? '<span class="tag meta">🔗 已分享</span>' : ""}
+      </div>
+      <div class="row muted" style="font-size:12.5px;margin-top:auto">
+        <span>🎬 ${p.set_count || 0} 套 · 分镜 ${p.shot_done}/${p.shot_total}</span>
+        <span class="sp"></span>
+        <span>🎒 道具 ${p.prop_done || 0}/${p.prop_total || 0}</span>
+        ${p.total_min ? `<span>⏱ ~${p.total_min}m</span>` : ""}
+      </div>
+      <div class="progress"><i style="width:${pct}%"></i></div>
+    </div>`;
+  }).join("")}</div>` : `
+  <div class="card empty-state">
+    <div class="big-ico">🎞️</div>
+    <h3 style="justify-content:center;margin:4px 0">还没有符合条件的拍摄方案</h3>
+    <p class="muted">你可以直接新建空白方案、用 AI 一键策划，或先加载内置示例模板体验全部功能。</p>
+    <div class="row" style="justify-content:center;margin-top:14px">
+      <button class="mint" id="emptyAi" type="button">✨ AI 生成方案</button>
+      <button class="primary" id="emptyNew" type="button">＋ 新建方案</button>
+      <button id="emptySeed" type="button">📘 加载示例模板</button>
+    </div>
+  </div>`}`;
+
+  $("#fq").addEventListener("input", e => {
+    filter.q = e.target.value;
+    clearTimeout(window._searchT);
+    window._searchT = setTimeout(loadPlans, 280);
+  });
+  $("#fstatus").addEventListener("change", e => { filter.status = e.target.value; loadPlans(); });
+  $$("[data-char]").forEach(b => b.addEventListener("click", () => {
+    filter.character = b.dataset.char;
+    loadPlans();
+  }));
+  $$(".plan-card").forEach(c => c.addEventListener("click", () => openPlan(+c.dataset.planId)));
+  $("#newPlan").addEventListener("click", () => planForm(null));
+  $("#aiGen2").addEventListener("click", () => aiGenerateForm());
+  const doSeed = async () => {
+    try {
+      const d = await api("POST", "/api/plans/seed");
+      toast("已加载示例方案模板！");
+      curPlan = d.plan;
+      renderDetail();
+    } catch (e) { toast(e.message, true); }
+  };
+  $("#seedBtn").addEventListener("click", doSeed);
+  if ($("#emptyAi")) $("#emptyAi").addEventListener("click", () => aiGenerateForm());
+  if ($("#emptyNew")) $("#emptyNew").addEventListener("click", () => planForm(null));
+  if ($("#emptySeed")) $("#emptySeed").addEventListener("click", doSeed);
+}
+
+/* ---------- 方案详情 ---------- */
+async function openPlan(id) {
+  const d = await api("GET", "/api/plans/" + id);
+  curPlan = d.plan;
+  renderDetail();
+}
+
+function findShot(id) {
+  for (const s of curPlan.sets) {
+    const f = s.shots.find(x => x.id === id);
+    if (f) return f;
+  }
+  return (curPlan.loose_shots || []).find(x => x.id === id);
+}
+
+function shotCard(sh, idx, totalInSet, setId) {
+  const hasImg = !!sh.ref_image;
+  const mode = hasImg ? (shotViewPref[sh.id] || "img") : "svg";
+  const mediaHtml = mode === "img" && hasImg
+    ? `<img class="shot-ref-img" src="${esc(sh.ref_image)}" alt="${esc(sh.title)}" data-zoom="${esc(sh.ref_image)}">`
+    : Diagrams.storyboardSVG(sh, curPlan);
+
+  return `<div class="shot ${sh.done ? "done" : ""}" data-shot-card="${sh.id}">
+    <div class="shot-head">
+      <span class="shot-num">#${String(idx + 1).padStart(2, "0")}</span>
+      <h4>${sh.done ? "✅ " : ""}${esc(sh.title)}</h4>
+      ${sh.duration_min ? `<span class="tag meta">⏱ ${sh.duration_min}m</span>` : ""}
+    </div>
+    <div class="shot-media">
+      ${mediaHtml}
+      ${hasImg ? `<button class="media-toggle no-print" type="button" data-toggle-media="${sh.id}">${mode === "img" ? "📐 看示意图" : "🖼 看参考图"}</button>` : ""}
+    </div>
+    <div class="shot-badges">
+      ${sh.shot_size ? `<span class="tag char">${esc(sh.shot_size)}</span>` : ""}
+      ${sh.focal ? `<span class="tag meta">🔭 ${esc(sh.focal)}</span>` : ""}
+      ${sh.aspect ? `<span class="tag meta">📐 ${esc(sh.aspect)}</span>` : ""}
+      ${sh.camera_params ? `<span class="tag meta">⚙️ ${esc(sh.camera_params)}</span>` : ""}
+    </div>
+    <div class="kv">
+      ${sh.camera ? `<b>机位</b> ${esc(sh.camera)}<br>` : ""}
+      ${sh.composition ? `<b>构图</b> ${esc(sh.composition)}<br>` : ""}
+      ${sh.pose ? `<b>姿势</b> ${esc(sh.pose)}` : ""}
+    </div>
+    ${sh.guide ? `<div class="guide">🎤 引导词：「${esc(sh.guide)}」</div>` : ""}
+    ${readonlyMode ? "" : `<div class="shot-actions no-print">
+      <button class="sm ${sh.done ? "" : "mint"}" type="button" data-shot-done="${sh.id}">${sh.done ? "取消已拍" : "✓ 拍完"}</button>
+      <button class="sm" type="button" data-shot-edit="${sh.id}">编辑</button>
+      <button class="sm" type="button" data-shot-dup="${sh.id}" title="复制分镜">复制</button>
+      ${setId !== null ? `
+        <button class="sm" type="button" data-shot-move="up" data-shot-id="${sh.id}" data-set-id="${setId}" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
+        <button class="sm" type="button" data-shot-move="down" data-shot-id="${sh.id}" data-set-id="${setId}" ${idx === totalInSet - 1 ? "disabled" : ""} title="下移">↓</button>
+      ` : ""}
+      <span class="sp"></span>
+      <button class="sm danger" type="button" data-shot-del="${sh.id}">删</button>
+    </div>`}
+  </div>`;
+}
+
+function renderDetail() {
+  showNavButtons(!!me);
+  const p = curPlan;
+  const setDiag = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
+  const pct = p.shot_total ? Math.round(p.shot_done / p.shot_total * 100) : 0;
+  const sec = (t, body) => body ? `<h3>${t}</h3><pre class="wrap">${esc(body)}</pre>` : "";
+  const showComposite = /合成|单人版|分饰/i.test(`${p.notes || ""} ${p.overview || ""}`) || (p.characters && p.characters.length >= 2 && p.notes);
+
+  const hasMeta = p.shoot_date || p.location || p.call_time || p.crew || p.budget;
+
+  $("#app").innerHTML = `
+  ${readonlyMode ? `<div class="share-banner no-print">
+    <span>🔗 <b>只读分享视图</b>（模特 / 妆娘 / 团队协作用）— 可直接进入手机现场模式或导出方案 PDF</span>
+    <span class="sp"></span>
+    <button class="mint sm" id="osBtnTop" type="button">📱 现场模式</button>
+    <button class="sm" id="printTop" type="button">📄 导出 PDF</button>
+  </div>` : `
+  <div class="row no-print" style="margin-bottom:12px">
+    <button id="back" type="button">← 返回列表</button>
+    <span class="sp"></span>
+    <button class="mint" id="onsiteBtn" type="button">📱 现场模式 Pro</button>
+    <button id="printBtn" type="button">📄 导出 PDF</button>
+    <button id="shareBtn" type="button">${p.share_token ? "🔗 管理分享" : "🔗 分享给团队"}</button>
+    <button id="dupPlan" type="button">📋 复制方案</button>
+    <button id="editPlan" type="button">✏️ 编辑方案</button>
+    <button class="danger" id="delPlan" type="button">删除</button>
+  </div>`}
+
+  <div class="card">
+    <div class="row">
+      <h2 style="flex:1">${esc(p.title)}</h2>
+      <span class="${statusClass(p.status)}">${esc(p.status)}</span>
+    </div>
+    <p class="muted" style="margin:4px 0 8px">${esc(p.work || "未填作品")}${p.costumes ? " · " + esc(p.costumes) : ""}</p>
+    <div>
+      ${p.characters.map(c => `<span class="tag char">👤 ${esc(c)}</span>`).join("")}
+      ${p.tags.map(t => `<span class="tag">${esc(t)}</span>`).join("")}
+      <span class="tag meta">🎬 分镜 ${p.shot_done}/${p.shot_total} (${pct}%)</span>
+      ${p.total_min ? `<span class="tag meta">⏱ 预计总耗时 ${p.total_min} 分钟</span>` : ""}
+    </div>
+    <div class="progress" style="margin-top:10px"><i style="width:${pct}%"></i></div>
+
+    ${hasMeta ? `<div class="callsheet-meta">
+      ${p.shoot_date ? `<div class="cs-item"><div class="cs-k">📅 拍摄日期</div><div class="cs-v">${esc(p.shoot_date)}</div></div>` : ""}
+      ${p.call_time ? `<div class="cs-item"><div class="cs-k">⏰ 集合/开拍时间</div><div class="cs-v">${esc(p.call_time)}</div></div>` : ""}
+      ${p.location ? `<div class="cs-item"><div class="cs-k">📍 场地 / 影棚</div><div class="cs-v">${esc(p.location)}</div></div>` : ""}
+      ${p.crew ? `<div class="cs-item"><div class="cs-k">👥 参与人员</div><div class="cs-v">${esc(p.crew)}</div></div>` : ""}
+      ${p.budget ? `<div class="cs-item"><div class="cs-k">💰 预算</div><div class="cs-v">${esc(p.budget)}</div></div>` : ""}
+    </div>` : ""}
+
+    ${sec("📋 方案概览", p.overview)}
+
+    <h3>🗺 场地与布景俯视图</h3>
+    <div class="diagram-box">
+      <div class="diagram-bar">
+        <span class="muted">动态绑定当前角色 · 支持自由拖拽家具、人物与机位</span>
+        <span class="sp"></span>
+        <button class="sm" id="dlSetSvg" type="button">⬇ 导出 SVG</button>
+        ${readonlyMode ? "" : '<button class="sm primary" id="editSetDiag" type="button">✏️ 交互编辑布景图</button>'}
+      </div>
+      <div class="diagram">${Diagrams.renderDiagramSVG(setDiag)}</div>
+    </div>
+    ${p.set_desc ? `<pre class="wrap">${esc(p.set_desc)}</pre>` : ""}
+  </div>
+
+  ${p.sets.map((s, sIdx) => {
+    const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+    const sDone = s.shots.filter(x => x.done).length;
+    const sMin = s.shots.reduce((a, b) => a + (Number(b.duration_min) || 10), 0);
+    return `<div class="card">
+      <div class="row">
+        <h3 style="margin:0;flex:1">${esc(s.name)} <span class="tag meta">${sDone}/${s.shots.length} 镜 · ~${sMin}m</span></h3>
+        ${readonlyMode ? "" : `
+          <button class="sm" type="button" data-set-move="up" data-set-id="${s.id}" ${sIdx === 0 ? "disabled" : ""} title="套系上移">↑</button>
+          <button class="sm" type="button" data-set-move="down" data-set-id="${s.id}" ${sIdx === p.sets.length - 1 ? "disabled" : ""} title="套系下移">↓</button>
+          <button class="sm mint" type="button" data-set-aishots="${s.id}">✨ AI 续写分镜</button>
+          <button class="sm primary" type="button" data-shot-add="${s.id}">＋ 加分镜</button>
+          <button class="sm" type="button" data-set-edit="${s.id}">编辑这套</button>
+          <button class="sm danger" type="button" data-set-del="${s.id}">删这套</button>
+        `}
+      </div>
+      <h3>💡 打光灯位图</h3>
+      <div class="diagram-box">
+        <div class="diagram-bar">
+          <span class="muted">预设：${esc((LIGHTING_OPTS.find(x => x[0] === s.lighting_type) || ["", "通用"])[1])}</span>
+          <span class="sp"></span>
+          <button class="sm" type="button" data-dl-lsvg="${s.id}">⬇ 导出 SVG</button>
+          ${readonlyMode ? "" : `<button class="sm primary" type="button" data-edit-ldiag="${s.id}">✏️ 交互编辑灯位图</button>`}
+        </div>
+        <div class="diagram">${Diagrams.renderDiagramSVG(lDiag)}</div>
+      </div>
+      ${s.lighting_desc ? `<pre class="wrap">${esc(s.lighting_desc)}</pre>` : ""}
+      <h3>🎞 分镜列表</h3>
+      <div class="grid">
+        ${s.shots.length ? s.shots.map((sh, i) => shotCard(sh, i, s.shots.length, s.id)).join("") : '<p class="muted">还没有分镜，点「＋ 加分镜」或「✨ AI 续写分镜」。</p>'}
+      </div>
+    </div>`;
+  }).join("")}
+
+  ${(p.loose_shots && p.loose_shots.length) ? `<div class="card">
+    <h3 style="margin-top:0">📌 未分组分镜（${p.loose_shots.length}）</h3>
+    <p class="muted">这些分镜暂未归入具体套系，可在「编辑」中指定所属套系。</p>
+    <div class="grid">${p.loose_shots.map((sh, i) => shotCard(sh, i, p.loose_shots.length, null)).join("")}</div>
+  </div>` : ""}
+
+  ${readonlyMode ? "" : `<div class="row no-print" style="margin-bottom:16px">
+    <button class="primary" id="addSet" type="button">＋ 新增一套（风格 / 服装）</button>
+  </div>`}
+
+  <div class="card">
+    <div class="row">
+      <h3 style="margin:0;flex:1">🎒 道具与筹备清单（${p.prop_done || 0}/${p.prop_total || 0}）</h3>
+    </div>
+    <div style="margin-top:8px">
+      ${p.props.length ? p.props.map(pr => `<div class="prop ${pr.done ? "done" : ""}">
+        <input type="checkbox" data-prop="${pr.id}" ${pr.done ? "checked" : ""} ${readonlyMode ? "disabled" : ""}>
+        <span class="prop-name" style="flex:1">${esc(pr.name)}</span>
+        <span class="tag ${pr.category === "必备" ? "status" : ""}">${esc(pr.category)}</span>
+        ${readonlyMode ? "" : `<button class="sm danger no-print" type="button" data-prop-del="${pr.id}">删</button>`}
+      </div>`).join("") : '<p class="muted">暂无道具记录。</p>'}
+    </div>
+    ${readonlyMode ? "" : `<div class="row no-print" style="margin-top:12px">
+      <input id="newProp" placeholder="输入道具名，回车即可快速添加…" style="flex:1;padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
+      <select id="newPropCat" style="padding:8px 11px;border:1px solid var(--line);border-radius:9px;background:var(--card-alt);color:var(--ink)">
+        <option value="必备">必备</option><option value="加分">加分</option><option value="妆造">妆造</option><option value="器材">器材</option>
+      </select>
+      <button class="primary" id="addProp" type="button">＋ 添加</button>
+    </div>`}
+  </div>
+
+  ${(p.order_desc || p.pitfalls || p.notes) ? `<div class="card">
+    ${sec("⏱ 拍摄顺序", p.order_desc)}
+    ${sec("⚠️ 避坑清单", p.pitfalls)}
+    ${p.notes ? `<h3>📝 备注${showComposite ? " / 单人合成说明" : ""}</h3>
+      ${showComposite ? `<div class="diagram-box"><div class="diagram">${Diagrams.compositeSVG(p)}</div></div>` : ""}
+      <pre class="wrap">${esc(p.notes)}</pre>` : ""}
+  </div>` : ""}`;
+
+  // 绑定事件
+  const reload = () => openPlan(p.id);
+  if ($("#back")) $("#back").addEventListener("click", loadPlans);
+  if ($("#onsiteBtn")) $("#onsiteBtn").addEventListener("click", () => openOnsite(0));
+  if ($("#osBtnTop")) $("#osBtnTop").addEventListener("click", () => openOnsite(0));
+  if ($("#printBtn")) $("#printBtn").addEventListener("click", () => exportPlansAsPdf([p], `${p.title}-拍摄方案`));
+  if ($("#printTop")) $("#printTop").addEventListener("click", () => exportPlansAsPdf([p], `${p.title}-拍摄方案`));
+  if ($("#shareBtn")) $("#shareBtn").addEventListener("click", () => shareModal(p));
+  if ($("#editPlan")) $("#editPlan").addEventListener("click", () => planForm(p));
+  if ($("#dupPlan")) $("#dupPlan").addEventListener("click", async () => {
+    try {
+      const d = await api("POST", `/api/plans/${p.id}/duplicate`);
+      toast("已复制为新方案（所有勾选已重置）");
+      curPlan = d.plan;
+      renderDetail();
+    } catch (e) { toast(e.message, true); }
+  });
+  if ($("#delPlan")) $("#delPlan").addEventListener("click", async () => {
+    if (!confirm("确定删除这个方案吗？不可恢复。")) return;
+    await api("DELETE", "/api/plans/" + p.id);
+    toast("方案已删除");
+    loadPlans();
+  });
+  if ($("#dlSetSvg")) $("#dlSetSvg").addEventListener("click", () => {
+    Diagrams.downloadSVG(Diagrams.renderDiagramSVG(setDiag), `${p.title}-布景俯视图.svg`);
+  });
+  if ($("#editSetDiag")) $("#editSetDiag").addEventListener("click", () => {
+    openDiagramEditor("set", setDiag, p, async updated => {
+      await api("PUT", "/api/plans/" + p.id, { diagram_json: JSON.stringify(updated) });
+      toast("布景俯视图已保存");
+      reload();
+    });
+  });
+
+  $$("[data-dl-lsvg]").forEach(b => b.addEventListener("click", () => {
+    const s = p.sets.find(x => x.id === +b.dataset.dlLsvg);
+    if (!s) return;
+    const ld = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+    Diagrams.downloadSVG(Diagrams.renderDiagramSVG(ld), `${p.title}-${s.name}-灯位图.svg`);
+  }));
+  $$("[data-edit-ldiag]").forEach(b => b.addEventListener("click", () => {
+    const s = p.sets.find(x => x.id === +b.dataset.editLdiag);
+    if (!s) return;
+    const ld = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+    openDiagramEditor("lighting", ld, p, async updated => {
+      await api("PUT", "/api/sets/" + s.id, { lighting_json: JSON.stringify(updated) });
+      toast("打光灯位图已保存");
+      reload();
+    });
+  }));
+
+  $$("[data-zoom]").forEach(img => img.addEventListener("click", () => openLightbox(img.dataset.zoom)));
+  $$("[data-toggle-media]").forEach(b => b.addEventListener("click", () => {
+    const sid = +b.dataset.toggleMedia;
+    shotViewPref[sid] = (shotViewPref[sid] || "img") === "img" ? "svg" : "img";
+    renderDetail();
+  }));
+
+  if (readonlyMode) return;
+
+  if ($("#addSet")) $("#addSet").addEventListener("click", () => setForm(null));
+  const addPropFn = async () => {
+    const name = $("#newProp").value.trim();
+    if (!name) return;
+    await api("POST", `/api/plans/${p.id}/props`, { name, category: $("#newPropCat").value });
+    toast("道具已添加");
+    reload();
+  };
+  if ($("#addProp")) $("#addProp").addEventListener("click", addPropFn);
+  if ($("#newProp")) $("#newProp").addEventListener("keydown", e => { if (e.key === "Enter") addPropFn(); });
+
+  $$("[data-prop]").forEach(c => c.addEventListener("change", async () => {
+    await api("PUT", "/api/props/" + c.dataset.prop, { done: c.checked });
+    reload();
+  }));
+  $$("[data-prop-del]").forEach(b => b.addEventListener("click", async () => {
+    await api("DELETE", "/api/props/" + b.dataset.propDel);
+    reload();
+  }));
+  $$("[data-shot-done]").forEach(b => b.addEventListener("click", async () => {
+    const sh = findShot(+b.dataset.shotDone);
+    await api("PUT", "/api/shots/" + sh.id, { done: !sh.done });
+    reload();
+  }));
+  $$("[data-shot-edit]").forEach(b => b.addEventListener("click", () => shotForm(findShot(+b.dataset.shotEdit))));
+  $$("[data-shot-dup]").forEach(b => b.addEventListener("click", async () => {
+    const sh = findShot(+b.dataset.shotDup);
+    if (!sh) return;
+    await api("POST", `/api/plans/${p.id}/shots`, {
+      set_id: sh.set_id, title: sh.title + "（副本）", focal: sh.focal, camera: sh.camera,
+      composition: sh.composition, pose: sh.pose, guide: sh.guide, pose_type: sh.pose_type,
+      shot_size: sh.shot_size, aspect: sh.aspect, camera_params: sh.camera_params,
+      duration_min: sh.duration_min, ref_image: sh.ref_image,
+    });
+    toast("分镜已复制");
+    reload();
+  }));
+  $$("[data-shot-del]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("删除这张分镜？")) return;
+    await api("DELETE", "/api/shots/" + b.dataset.shotDel);
+    toast("分镜已删除");
+    reload();
+  }));
+  $$("[data-shot-add]").forEach(b => b.addEventListener("click", () => shotForm(null, +b.dataset.shotAdd)));
+  $$("[data-set-edit]").forEach(b => b.addEventListener("click", () => setForm(p.sets.find(s => s.id === +b.dataset.setEdit))));
+  $$("[data-set-del]").forEach(b => b.addEventListener("click", async () => {
+    if (!confirm("删除这一套及其所有分镜？")) return;
+    await api("DELETE", "/api/sets/" + b.dataset.setDel);
+    toast("套系已删除");
+    reload();
+  }));
+  $$("[data-set-aishots]").forEach(b => b.addEventListener("click", () => {
+    const s = p.sets.find(x => x.id === +b.dataset.setAishots);
+    if (s) aiExpandShotsForm(p, s);
+  }));
+  $$("[data-set-move]").forEach(b => b.addEventListener("click", async () => {
+    const ids = p.sets.map(x => x.id);
+    const idx = ids.indexOf(+b.dataset.setId);
+    const swap = b.dataset.setMove === "up" ? idx - 1 : idx + 1;
+    if (swap < 0 || swap >= ids.length) return;
+    [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+    const d = await api("POST", `/api/plans/${p.id}/reorder`, { set_ids: ids });
+    curPlan = d.plan;
+    renderDetail();
+  }));
+  $$("[data-shot-move]").forEach(b => b.addEventListener("click", async () => {
+    const setId = +b.dataset.setId;
+    const s = p.sets.find(x => x.id === setId);
+    if (!s) return;
+    const ids = s.shots.map(x => x.id);
+    const idx = ids.indexOf(+b.dataset.shotId);
+    const swap = b.dataset.shotMove === "up" ? idx - 1 : idx + 1;
+    if (swap < 0 || swap >= ids.length) return;
+    [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
+    const d = await api("POST", `/api/plans/${p.id}/reorder`, { set_id: setId, shot_ids: ids });
+    curPlan = d.plan;
+    renderDetail();
+  }));
+}
+
+/* ---------- 交互式 2D 布景 / 打光图编辑器 ---------- */
+function openDiagramEditor(mode, initialData, plan, onSave) {
+  let state = JSON.parse(JSON.stringify(initialData));
+  if (!Array.isArray(state.items)) state.items = [];
+  let selectedId = state.items[0] ? state.items[0].id : null;
+
+  const SWATCHES = ["#f5c542", "#ffd970", "#ffffff", "#39c2d7", "#f39c38", "#e85d9e", "#8fd6a0", "#2f7d57", "#2e6da4", "#9c7248", "#2a4a6e"];
+
+  showModal(`
+    <div class="row" style="margin-bottom:8px">
+      <h2 style="margin:0;flex:1">${mode === "lighting" ? "💡 交互编辑打光灯位图" : "🗺 交互编辑布景俯视图"}</h2>
+      <button class="sm" id="deExport" type="button">⬇ 导出 SVG</button>
+      <button class="sm" data-close-modal type="button">关闭</button>
+    </div>
+    <p class="muted" style="margin:0 0 10px">在画布中直接<b>按住拖拽</b>任意灯光/人物/相机/道具，点击选中后在右侧调整朝向、色温滤片与名称。</p>
+    ${mode === "lighting" ? `<div class="row" style="margin-bottom:8px">
+      <span class="muted">套用布光预设：</span>
+      ${LIGHTING_OPTS.map(([k, lbl]) => `<button class="sm" type="button" data-preset="${k}">${esc(lbl)}</button>`).join("")}
+    </div>` : ""}
+    <div class="row" style="margin-bottom:10px">
+      <span class="muted">添加元素：</span>
+      ${Object.entries(Diagrams.ELEMENT_CATALOG).map(([k, info]) =>
+        `<button class="sm" type="button" data-add-kind="${k}">＋ ${esc(info.name)}</button>`
+      ).join("")}
+      <label style="display:inline-flex;align-items:center;gap:5px;margin:0 0 0 auto;cursor:pointer">
+        <input type="checkbox" id="deDark" ${state.dark ? "checked" : ""}> 暗棚背景
+      </label>
+    </div>
+    <div class="diag-editor">
+      <div class="diag-canvas-wrap" id="deCanvas"></div>
+      <div class="diag-inspector" id="deInspector"></div>
+    </div>
+    <label for="deNote">底部图注说明</label>
+    <input id="deNote" value="${esc(state.note || "")}" placeholder="如：主光 5200K，背景压暗一档">
+    <div class="row" style="margin-top:14px">
+      <button class="primary" id="deSave" type="button">💾 保存布局</button>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `, true);
+
+  // 监听外层容器做指针拖拽，避免重绘 SVG 时丢失 pointermove
+  let dragCtx = null;
+  const wrapEl = $("#deCanvas");
+  function paintCanvasOnly() {
+    wrapEl.innerHTML = Diagrams.renderDiagramSVG(state, { interactive: true, selectedId });
+  }
+  wrapEl.addEventListener("pointerdown", e => {
+    const g = e.target.closest("[data-item-id]");
+    if (!g) { selectedId = null; paintCanvasOnly(); renderInspector(); return; }
+    const id = g.dataset.itemId;
+    selectedId = id;
+    const item = state.items.find(x => x.id === id);
+    if (!item) return;
+    wrapEl.setPointerCapture(e.pointerId);
+    const svg = wrapEl.querySelector("svg");
+    const rect = svg.getBoundingClientRect();
+    dragCtx = {
+      item, rect,
+      startX: e.clientX, startY: e.clientY,
+      origX: Number(item.x) || 280, origY: Number(item.y) || 160,
+    };
+    paintCanvasOnly();
+    renderInspector();
+  });
+  wrapEl.addEventListener("pointermove", e => {
+    if (!dragCtx) return;
+    const dx = (e.clientX - dragCtx.startX) * (560 / dragCtx.rect.width);
+    const dy = (e.clientY - dragCtx.startY) * (330 / dragCtx.rect.height);
+    dragCtx.item.x = Math.max(24, Math.min(536, Math.round(dragCtx.origX + dx)));
+    dragCtx.item.y = Math.max(24, Math.min(298, Math.round(dragCtx.origY + dy)));
+    paintCanvasOnly();
+  });
+  const stopDrag = () => { dragCtx = null; };
+  wrapEl.addEventListener("pointerup", stopDrag);
+  wrapEl.addEventListener("pointercancel", stopDrag);
+
+  function renderInspector() {
+    const box = $("#deInspector");
+    const item = state.items.find(x => x.id === selectedId);
+    if (!item) {
+      box.innerHTML = `<div class="muted">点击画布中的任意元素即可编辑它的名称、照射角度、颜色或删除它。</div>`;
+      return;
+    }
+    const hasAngle = ["softbox", "flash", "rgb", "reflector", "camera"].includes(item.kind);
+    const hasWidth = ["backdrop", "prop"].includes(item.kind);
+    box.innerHTML = `
+      <b>当前选中：${esc((Diagrams.ELEMENT_CATALOG[item.kind] || {}).name || item.kind)}</b>
+      <label for="diLabel">标签名</label>
+      <input id="diLabel" value="${esc(item.label || "")}">
+      ${hasAngle ? `<label for="diAngle">照射/朝向角度：<span id="diAngleVal">${item.angle || 0}°</span></label>
+      <input id="diAngle" type="range" min="0" max="355" step="5" value="${item.angle || 0}">` : ""}
+      ${hasWidth ? `<label for="diW">宽度：<span id="diWVal">${item.w || 100}</span></label>
+      <input id="diW" type="range" min="50" max="380" step="10" value="${item.w || 100}">` : ""}
+      <label>颜色 / 滤色片</label>
+      <div class="swatch-row">
+        ${SWATCHES.map(c => `<button type="button" class="swatch ${item.color === c ? "active" : ""}" style="background:${c}" data-sw="${c}"></button>`).join("")}
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button class="sm danger" id="diDel" type="button" style="width:100%">🗑 删除此元素</button>
+      </div>
+    `;
+    $("#diLabel").addEventListener("input", e => { item.label = e.target.value; paintCanvasOnly(); });
+    if ($("#diAngle")) {
+      $("#diAngle").addEventListener("input", e => {
+        item.angle = +e.target.value;
+        $("#diAngleVal").textContent = item.angle + "°";
+        paintCanvasOnly();
+      });
+    }
+    if ($("#diW")) {
+      $("#diW").addEventListener("input", e => {
+        item.w = +e.target.value;
+        $("#diWVal").textContent = item.w;
+        paintCanvasOnly();
+      });
+    }
+    $$("#deInspector [data-sw]").forEach(sw => sw.addEventListener("click", () => {
+      item.color = sw.dataset.sw;
+      paintCanvasOnly();
+      renderInspector();
+    }));
+    $("#diDel").addEventListener("click", () => {
+      state.items = state.items.filter(x => x.id !== item.id);
+      selectedId = state.items[0] ? state.items[0].id : null;
+      paintCanvasOnly();
+      renderInspector();
+    });
+  }
+
+  $$("#modal [data-add-kind]").forEach(b => b.addEventListener("click", () => {
+    const kind = b.dataset.addKind;
+    const cat = Diagrams.ELEMENT_CATALOG[kind];
+    const nid = "el_" + Date.now().toString(36) + "_" + Math.floor(Math.random() * 999);
+    state.items.push({
+      id: nid, kind, label: cat.name,
+      x: 220 + Math.floor(Math.random() * 120),
+      y: 120 + Math.floor(Math.random() * 90),
+      angle: cat.defaultAngle, color: cat.color,
+      w: kind === "backdrop" ? 200 : kind === "prop" ? 90 : undefined,
+    });
+    selectedId = nid;
+    paintCanvasOnly();
+    renderInspector();
+  }));
+
+  $$("#modal [data-preset]").forEach(b => b.addEventListener("click", () => {
+    state = Diagrams.lightingPreset(b.dataset.preset, plan.characters);
+    selectedId = state.items[0] ? state.items[0].id : null;
+    $("#deDark").checked = !!state.dark;
+    $("#deNote").value = state.note || "";
+    paintCanvasOnly();
+    renderInspector();
+  }));
+
+  $("#deDark").addEventListener("change", e => { state.dark = e.target.checked; paintCanvasOnly(); });
+  $("#deNote").addEventListener("input", e => { state.note = e.target.value; paintCanvasOnly(); });
+  $("#deExport").addEventListener("click", () => {
+    Diagrams.downloadSVG(Diagrams.renderDiagramSVG(state), `${plan.title}-diagram.svg`);
+  });
+  $("#deSave").addEventListener("click", async () => {
+    const btn = $("#deSave");
+    btn.disabled = true;
+    try {
+      await onSave(state);
+      closeModal();
+    } catch (e) {
+      toast(e.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  paintCanvasOnly();
+  renderInspector();
+}
+
+/* ---------- 现场模式 Pro（逐镜专注卡 / 防熄屏 / 计时 / 快捷抽屉 / 手势键盘） ---------- */
+let osState = {
+  active: false, setIdx: 0, shotIdx: 0, view: "deck", onlyUndone: false,
+  drawer: null, startTs: 0, timerId: null, wakeLock: null, keyHandler: null,
+};
+
+async function toggleWakeLock(enable) {
+  if (!("wakeLock" in navigator)) {
+    toast("当前浏览器不支持防熄屏接口", true);
+    return;
+  }
+  try {
+    if (enable && !osState.wakeLock) {
+      osState.wakeLock = await navigator.wakeLock.request("screen");
+      osState.wakeLock.addEventListener("release", () => { osState.wakeLock = null; updateWakeBtn(); });
+      toast("已开启防熄屏常亮");
+    } else if (!enable && osState.wakeLock) {
+      await osState.wakeLock.release();
+      osState.wakeLock = null;
+      toast("已关闭防熄屏");
+    }
+  } catch (e) {
+    toast("无法开启防熄屏：" + e.message, true);
+  }
+  updateWakeBtn();
+}
+function updateWakeBtn() {
+  const b = $("#osWake");
+  if (b) {
+    b.className = "sm " + (osState.wakeLock ? "mint" : "ghost");
+    b.textContent = osState.wakeLock ? "🔋 常亮中" : "🔋 防熄屏";
+  }
+}
+
+function exitOnsite() {
+  osState.active = false;
+  if (osState.timerId) { clearInterval(osState.timerId); osState.timerId = null; }
+  if (osState.wakeLock) { osState.wakeLock.release().catch(() => {}); osState.wakeLock = null; }
+  if (osState.keyHandler) { document.removeEventListener("keydown", osState.keyHandler); osState.keyHandler = null; }
+  $("#onsite").style.display = "none";
+  $("#onsite").innerHTML = "";
+  renderDetail();
+}
+
+function openOnsite(setIdx = 0) {
+  osState = {
+    active: true, setIdx, shotIdx: 0, view: "deck", onlyUndone: false,
+    drawer: null, startTs: Date.now(), timerId: null, wakeLock: null, keyHandler: null,
+  };
+  osState.keyHandler = e => {
+    if (!osState.active) return;
+    if (e.key === "Escape") exitOnsite();
+    else if (e.key === "ArrowRight") stepOnsiteShot(1);
+    else if (e.key === "ArrowLeft") stepOnsiteShot(-1);
+  };
+  document.addEventListener("keydown", osState.keyHandler);
+  osState.timerId = setInterval(() => {
+    const el = $("#osClock");
+    if (!el) return;
+    const sec = Math.floor((Date.now() - osState.startTs) / 1000);
+    const mm = String(Math.floor(sec / 60)).padStart(2, "0");
+    const ss = String(sec % 60).padStart(2, "0");
+    el.textContent = `⏱ ${mm}:${ss}`;
+  }, 1000);
+  renderOnsite();
+}
+
+function getFilteredOnsiteShots(s) {
+  if (!s) return [];
+  return osState.onlyUndone ? s.shots.filter(x => !x.done) : s.shots;
+}
+
+function stepOnsiteShot(delta) {
+  const s = curPlan.sets[osState.setIdx];
+  const list = getFilteredOnsiteShots(s);
+  if (!list.length) return;
+  osState.shotIdx = Math.max(0, Math.min(list.length - 1, osState.shotIdx + delta));
+  renderOnsite();
+}
+
+function renderOnsite() {
+  const p = curPlan;
+  const s = p.sets[osState.setIdx] || p.sets[0];
+  const el = $("#onsite");
+  el.style.display = "";
+  if (!s) {
+    el.innerHTML = `<div class="os-wrap"><button id="osExit" class="ghost">← 退出</button><p>当前方案还没有套系。</p></div>`;
+    $("#osExit").addEventListener("click", exitOnsite);
+    return;
+  }
+
+  const list = getFilteredOnsiteShots(s);
+  if (osState.shotIdx >= list.length) osState.shotIdx = Math.max(0, list.length - 1);
+  const doneCnt = s.shots.filter(x => x.done).length;
+  const remMin = s.shots.filter(x => !x.done).reduce((a, b) => a + (Number(b.duration_min) || 10), 0);
+  const sec = Math.floor((Date.now() - osState.startTs) / 1000);
+  const clockText = `⏱ ${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
+
+  let drawerHtml = "";
+  if (osState.drawer === "lighting") {
+    const ld = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+    drawerHtml = `<div class="os-drawer">
+      <div class="row" style="margin-bottom:8px"><b>💡 当前套系打光图</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
+      <div style="background:#fff;border-radius:10px;overflow:hidden">${Diagrams.renderDiagramSVG(ld)}</div>
+      ${s.lighting_desc ? `<p style="margin:8px 0 0;font-size:14px;opacity:.9">${esc(s.lighting_desc)}</p>` : ""}
+    </div>`;
+  } else if (osState.drawer === "set") {
+    const sd = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
+    drawerHtml = `<div class="os-drawer">
+      <div class="row" style="margin-bottom:8px"><b>🗺 场地布景俯视图</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
+      <div style="background:#fff;border-radius:10px;overflow:hidden">${Diagrams.renderDiagramSVG(sd)}</div>
+      ${p.set_desc ? `<p style="margin:8px 0 0;font-size:14px;opacity:.9">${esc(p.set_desc)}</p>` : ""}
+    </div>`;
+  } else if (osState.drawer === "props") {
+    drawerHtml = `<div class="os-drawer">
+      <div class="row" style="margin-bottom:8px"><b>🎒 道具清单（${p.props.filter(x => x.done).length}/${p.props.length}）</b><span class="sp"></span><button class="ghost sm" id="osCloseDrawer">收起</button></div>
+      ${p.props.map(pr => `<div style="padding:5px 0;border-bottom:1px dashed rgba(255,255,255,0.12);font-size:15px">
+        ${pr.done ? "✅ " : "⬜ "}${esc(pr.name)} <span style="opacity:.65;font-size:12px">(${esc(pr.category)})</span>
+      </div>`).join("") || '<p style="opacity:.7">无道具记录</p>'}
+    </div>`;
+  }
+
+  const renderShotBody = (sh, numLabel) => `
+    <div class="os-card" id="osSwipeCard">
+      <div class="row" style="margin-bottom:10px">
+        <span class="os-pill">${numLabel}</span>
+        ${sh.shot_size ? `<span class="os-pill">${esc(sh.shot_size)}</span>` : ""}
+        ${sh.focal ? `<span class="os-pill">🔭 ${esc(sh.focal)}</span>` : ""}
+        ${sh.aspect ? `<span class="os-pill">📐 ${esc(sh.aspect)}</span>` : ""}
+        ${sh.camera_params ? `<span class="os-pill">⚙️ ${esc(sh.camera_params)}</span>` : ""}
+      </div>
+      ${sh.ref_image ? `<img class="os-ref" src="${esc(sh.ref_image)}" alt="${esc(sh.title)}">` : Diagrams.storyboardSVG(sh, p)}
+      <div class="os-title">${sh.done ? "✅ " : ""}${esc(sh.title)}</div>
+      <div class="os-specs">
+        ${sh.camera ? `<b>机位：</b>${esc(sh.camera)}<br>` : ""}
+        ${sh.composition ? `<b>构图：</b>${esc(sh.composition)}<br>` : ""}
+        ${sh.pose ? `<b>姿势：</b>${esc(sh.pose)}` : ""}
+      </div>
+      ${sh.guide ? `<div class="os-guide">🎤 「${esc(sh.guide)}」</div>` : ""}
+      ${osState.view === "list" ? `
+        <button class="${sh.done ? "ghost" : "mint"}" style="margin-top:12px;width:100%;padding:12px;font-size:15px" data-os-done="${sh.id}">
+          ${sh.done ? "↩ 取消已拍" : "✅ 标记已拍"}
+        </button>` : ""}
+    </div>`;
+
+  let bodyHtml = "";
+  if (!list.length) {
+    bodyHtml = `<div class="os-card" style="text-align:center;padding:34px">
+      <div style="font-size:36px">🎉</div>
+      <div class="os-title">${osState.onlyUndone ? "这一套全拍完啦！" : "这一套还没有分镜"}</div>
+      ${osState.onlyUndone ? '<button class="ghost" id="osShowAll">显示全部已拍分镜</button>' : ""}
+    </div>`;
+  } else if (osState.view === "deck") {
+    const sh = list[osState.shotIdx];
+    bodyHtml = renderShotBody(sh, `第 ${osState.shotIdx + 1} / ${list.length} 镜`) + `
+      <div class="os-nav">
+        <button class="ghost" id="osPrev" ${osState.shotIdx === 0 ? "disabled" : ""}>← 上一镜</button>
+        <button class="${sh.done ? "ghost" : "mint"} os-primary" data-os-done="${sh.id}" data-auto-next="1">
+          ${sh.done ? "↩ 取消已拍" : "✅ 拍完并下一镜"}
+        </button>
+        <button class="ghost" id="osNext" ${osState.shotIdx >= list.length - 1 ? "disabled" : ""}>下一镜 →</button>
+      </div>
+      <p style="text-align:center;opacity:.55;font-size:12px;margin-top:10px">支持左右滑动切镜 · 键盘 ← / → / Esc</p>`;
+  } else {
+    bodyHtml = list.map((sh, i) => renderShotBody(sh, `#${i + 1}`)).join("");
+  }
+
+  el.innerHTML = `<div class="os-wrap">
+    <div class="os-bar">
+      <b style="font-size:17px">📱 现场模式 · ${esc(p.title)}</b>
+      <span class="sp"></span>
+      <span class="os-pill" id="osClock">${clockText}</span>
+      <span class="os-pill">进度 ${doneCnt}/${s.shots.length} · 剩约 ${remMin}m</span>
+      <button class="sm ${osState.wakeLock ? "mint" : "ghost"}" id="osWake" type="button">${osState.wakeLock ? "🔋 常亮中" : "🔋 防熄屏"}</button>
+      <button class="sm ghost" id="osExit" type="button">✕ 退出</button>
+    </div>
+
+    <div class="row" style="margin-top:10px">
+      ${p.sets.map((x, i) => `<button class="sm ${i === osState.setIdx ? "mint" : "ghost"}" data-os-set="${i}">${esc(x.name)}</button>`).join("")}
+    </div>
+
+    <div class="row" style="margin-top:8px">
+      <button class="sm ${osState.view === "deck" ? "mint" : "ghost"}" id="osViewDeck">🎯 逐镜卡</button>
+      <button class="sm ${osState.view === "list" ? "mint" : "ghost"}" id="osViewList">📋 列表</button>
+      <button class="sm ${osState.onlyUndone ? "mint" : "ghost"}" id="osOnlyUndone">${osState.onlyUndone ? "✓ 仅看未拍" : "只看未拍"}</button>
+      <span class="sp"></span>
+      <button class="sm ${osState.drawer === "lighting" ? "mint" : "ghost"}" data-os-drawer="lighting">💡 灯位图</button>
+      <button class="sm ${osState.drawer === "set" ? "mint" : "ghost"}" data-os-drawer="set">🗺 布景</button>
+      <button class="sm ${osState.drawer === "props" ? "mint" : "ghost"}" data-os-drawer="props">🎒 道具</button>
+    </div>
+
+    ${drawerHtml}
+    ${bodyHtml}
+  </div>`;
+
+  $("#osExit").addEventListener("click", exitOnsite);
+  $("#osWake").addEventListener("click", () => toggleWakeLock(!osState.wakeLock));
+  $("#osViewDeck").addEventListener("click", () => { osState.view = "deck"; renderOnsite(); });
+  $("#osViewList").addEventListener("click", () => { osState.view = "list"; renderOnsite(); });
+  $("#osOnlyUndone").addEventListener("click", () => { osState.onlyUndone = !osState.onlyUndone; osState.shotIdx = 0; renderOnsite(); });
+  if ($("#osShowAll")) $("#osShowAll").addEventListener("click", () => { osState.onlyUndone = false; renderOnsite(); });
+  if ($("#osCloseDrawer")) $("#osCloseDrawer").addEventListener("click", () => { osState.drawer = null; renderOnsite(); });
+  if ($("#osPrev")) $("#osPrev").addEventListener("click", () => stepOnsiteShot(-1));
+  if ($("#osNext")) $("#osNext").addEventListener("click", () => stepOnsiteShot(1));
+
+  el.querySelectorAll("[data-os-set]").forEach(b => b.addEventListener("click", () => {
+    osState.setIdx = +b.dataset.osSet;
+    osState.shotIdx = 0;
+    renderOnsite();
+  }));
+  el.querySelectorAll("[data-os-drawer]").forEach(b => b.addEventListener("click", () => {
+    osState.drawer = osState.drawer === b.dataset.osDrawer ? null : b.dataset.osDrawer;
+    renderOnsite();
+  }));
+  el.querySelectorAll("[data-os-done]").forEach(b => b.addEventListener("click", async () => {
+    const sh = findShot(+b.dataset.osDone);
+    if (!sh) return;
+    const wasDone = !!sh.done;
+    if (readonlyMode) {
+      sh.done = wasDone ? 0 : 1;
+      toast("只读模式：仅本机临时标记");
+    } else {
+      await api("PUT", "/api/shots/" + sh.id, { done: !wasDone });
+      const d = await api("GET", "/api/plans/" + p.id);
+      curPlan = d.plan;
+    }
+    if (b.dataset.autoNext && !osState.onlyUndone && !wasDone) {
+      const nl = getFilteredOnsiteShots(curPlan.sets[osState.setIdx]);
+      if (osState.shotIdx < nl.length - 1) osState.shotIdx++;
+    }
+    renderOnsite();
+  }));
+
+  // 触控左右滑动切镜
+  const card = $("#osSwipeCard");
+  if (card && osState.view === "deck") {
+    let sx = 0, sy = 0;
+    card.addEventListener("touchstart", e => { sx = e.touches[0].clientX; sy = e.touches[0].clientY; }, { passive: true });
+    card.addEventListener("touchend", e => {
+      const dx = e.changedTouches[0].clientX - sx;
+      const dy = e.changedTouches[0].clientY - sy;
+      if (Math.abs(dx) > 55 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+        stepOnsiteShot(dx < 0 ? 1 : -1);
+      }
+    }, { passive: true });
+  }
+}
+
+/* ---------- 分享链接弹窗 ---------- */
+async function shareModal(plan) {
+  let token = plan.share_token || "";
+  const render = () => {
+    const fullUrl = token ? `${location.origin}/share/${token}` : "";
+    showModal(`
+      <h2>🔗 分享方案给模特 / 妆娘 / 团队</h2>
+      <p class="muted">开启后，任何拿到链接的人都可以<b>免登录只读查看</b>本方案的布景图、打光图、分镜脚本、参考图和现场模式，无法修改你的数据。</p>
+      ${token ? `
+        <label>只读分享链接</label>
+        <div class="row">
+          <input id="shUrl" value="${esc(fullUrl)}" readonly style="flex:1">
+          <button class="primary" id="shCopy" type="button">📋 复制链接</button>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button id="shRegen" type="button">🔄 重置新链接</button>
+          <button class="danger" id="shOff" type="button">关闭分享</button>
+          <span class="sp"></span>
+          <button data-close-modal type="button">完成</button>
+        </div>
+      ` : `
+        <div class="row" style="margin-top:14px">
+          <button class="primary" id="shOn" type="button">✨ 生成只读分享链接</button>
+          <button data-close-modal type="button">取消</button>
+        </div>
+      `}
+    `);
+    if ($("#shOn")) $("#shOn").addEventListener("click", async () => {
+      const r = await api("POST", `/api/plans/${plan.id}/share`, {});
+      token = r.share_token;
+      curPlan.share_token = token;
+      toast("已开启只读分享");
+      render();
+    });
+    if ($("#shCopy")) $("#shCopy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(fullUrl); toast("分享链接已复制到剪贴板"); }
+      catch { $("#shUrl").select(); document.execCommand("copy"); toast("链接已复制"); }
+    });
+    if ($("#shRegen")) $("#shRegen").addEventListener("click", async () => {
+      if (!confirm("重置后旧链接将立即失效，确认继续？")) return;
+      const r = await api("POST", `/api/plans/${plan.id}/share`, { regenerate: true });
+      token = r.share_token;
+      curPlan.share_token = token;
+      toast("已生成新的分享链接");
+      render();
+    });
+    if ($("#shOff")) $("#shOff").addEventListener("click", async () => {
+      await api("DELETE", `/api/plans/${plan.id}/share`);
+      token = "";
+      curPlan.share_token = "";
+      toast("已关闭公开分享");
+      closeModal();
+      renderDetail();
+    });
+  };
+  render();
+}
+
+/* ---------- 方案 / 套系 / 分镜表单 ---------- */
+function planForm(p) {
+  showModal(`
+    <h2>${p ? "编辑拍摄方案" : "新建拍摄方案"}</h2>
+    <div class="form-2col">
+      <div>${field("标题 *", "f_title", p?.title, 0, "如：莉莉 · 鸣潮正片")}</div>
+      <div>${field("作品名", "f_work", p?.work, 0, "如：鸣潮 / 碧蓝档案")}</div>
+    </div>
+    <div class="form-2col">
+      <div>${field("角色（逗号分隔，自动联动布景/分镜图）", "f_characters", p?.characters?.join("，"), 0, "如：莉莉")}</div>
+      <div>${field("服装", "f_costumes", p?.costumes, 0, "如：常服 / 战斗服")}</div>
+    </div>
+    <div class="form-2col">
+      <div>${field("风格标签（逗号分隔）", "f_tags", p?.tags?.join("，"), 0, "如：电影感，暗调")}</div>
+      <div><label for="f_status">状态</label><select id="f_status">${statuses.map(s => `<option ${p?.status === s ? "selected" : ""}>${esc(s)}</option>`).join("")}</select></div>
+    </div>
+    <div class="form-3col">
+      <div>${field("📅 拍摄日期", "f_date", p?.shoot_date, 0, "2026-05-01")}</div>
+      <div>${field("⏰ 集合时间", "f_time", p?.call_time, 0, "13:30 化妆 / 15:00 开拍")}</div>
+      <div>${field("💰 预算", "f_budget", p?.budget, 0, "棚费 300 + 道具 150")}</div>
+    </div>
+    <div class="form-2col">
+      <div>${field("📍 拍摄场地 / 影棚", "f_loc", p?.location, 0, "影棚地址或外景地")}</div>
+      <div>${field("👥 人员名单", "f_crew", p?.crew, 0, "摄影 / Coser / 妆娘 / 后勤")}</div>
+    </div>
+    ${field("方案概览", "f_overview", p?.overview, 1, "角色区分、表情基调、固定站位…")}
+    ${field("布景说明", "f_set_desc", p?.set_desc, 1, "背景墙、地面、家具道具布置…")}
+    ${field("拍摄顺序", "f_order_desc", p?.order_desc, 1, "按换装和灯光变动最少的顺序排期…")}
+    ${field("避坑清单", "f_pitfalls", p?.pitfalls, 1, "每行一条注意事项")}
+    ${field("备注 / 合成说明", "f_notes", p?.notes, 1, "补充信息、单人分饰合成流程等")}
+    <div class="err" id="fe"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="fsave" type="button">保存方案</button>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `, true);
+
+  $("#fsave").addEventListener("click", async () => {
+    const body = {
+      title: $("#f_title").value, work: $("#f_work").value,
+      characters: $("#f_characters").value, costumes: $("#f_costumes").value,
+      tags: $("#f_tags").value, status: $("#f_status").value,
+      shoot_date: $("#f_date").value, call_time: $("#f_time").value,
+      budget: $("#f_budget").value, location: $("#f_loc").value, crew: $("#f_crew").value,
+      overview: $("#f_overview").value, set_desc: $("#f_set_desc").value,
+      order_desc: $("#f_order_desc").value, pitfalls: $("#f_pitfalls").value,
+      notes: $("#f_notes").value,
+    };
+    try {
+      const d = p ? await api("PUT", "/api/plans/" + p.id, body) : await api("POST", "/api/plans", body);
+      closeModal();
+      toast(p ? "方案已更新" : "新方案已创建");
+      curPlan = d.plan;
+      renderDetail();
+    } catch (e) { $("#fe").textContent = e.message; }
+  });
+}
+
+function shotForm(sh, setId) {
+  const defaultPose = sh?.pose_type || (curPlan.characters.length === 1 ? "single" : "duo");
+  showModal(`
+    <h2>${sh ? "编辑分镜" : "新增分镜"}</h2>
+    <div class="form-2col">
+      <div>${field("分镜标题 *", "s_title", sh?.title, 0, "如：回头特写 / 战损定妆")}</div>
+      <div>
+        <label for="s_set">所属套系</label>
+        <select id="s_set">
+          ${curPlan.sets.map(st => `<option value="${st.id}" ${(setId ?? sh?.set_id) === st.id ? "selected" : ""}>${esc(st.name)}</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="form-3col">
+      <div><label for="s_size">景别</label><select id="s_size">${SHOT_SIZE_OPTS.map(v => `<option value="${v}" ${(sh?.shot_size || "") === v ? "selected" : ""}>${v || "未指定"}</option>`).join("")}</select></div>
+      <div><label for="s_aspect">画幅比例</label><select id="s_aspect">${ASPECT_OPTS.map(v => `<option value="${v}" ${(sh?.aspect || "3:4") === v ? "selected" : ""}>${v}</option>`).join("")}</select></div>
+      <div>${field("预计耗时（分钟）", "s_min", sh?.duration_min ?? 10, 0, "10")}</div>
+    </div>
+    <div class="form-2col">
+      <div>${field("焦段", "s_focal", sh?.focal, 0, "如 35mm / 85mm")}</div>
+      <div>${field("曝光参数参考", "s_params", sh?.camera_params, 0, "如 f/2.0 · 1/250s · ISO 200")}</div>
+    </div>
+    ${field("机位与角度", "s_camera", sh?.camera, 0, "如：低机位微仰拍")}
+    ${field("构图要点", "s_composition", sh?.composition, 1)}
+    ${field("模特姿势", "s_pose", sh?.pose, 1)}
+    ${field("🎤 现场引导词（对 Coser 说的话）", "s_guide", sh?.guide, 1)}
+    <label for="s_pose_type">脚本图姿势模板</label>
+    <select id="s_pose_type">${POSE_OPTS.map(([v, t]) => `<option value="${v}" ${defaultPose === v ? "selected" : ""}>${t}</option>`).join("")}</select>
+    <label>🖼 参考图 / 情绪板（可选：上传本地图片自动压缩，或粘贴图片链接）</label>
+    <div class="row">
+      <input id="s_ref" value="${esc(sh?.ref_image || "")}" placeholder="/uploads/... 或 https://..." style="flex:1">
+      <button type="button" id="s_uploadBtn">📤 上传图片</button>
+      <input type="file" id="s_file" accept="image/*" style="display:none">
+    </div>
+    <div id="s_refPreview" style="margin-top:8px">${sh?.ref_image ? `<img src="${esc(sh.ref_image)}" style="max-height:130px;border-radius:8px;border:1px solid var(--line)">` : ""}</div>
+    <div class="err" id="fe"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="fsave" type="button">保存分镜</button>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `);
+
+  $("#s_uploadBtn").addEventListener("click", () => $("#s_file").click());
+  $("#s_file").addEventListener("change", async e => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const btn = $("#s_uploadBtn");
+    btn.disabled = true;
+    btn.textContent = "压缩上传中…";
+    try {
+      const dataUrl = await compressImageFile(file);
+      const r = await api("POST", "/api/uploads", { data_url: dataUrl });
+      $("#s_ref").value = r.url;
+      $("#s_refPreview").innerHTML = `<img src="${esc(r.url)}" style="max-height:130px;border-radius:8px;border:1px solid var(--line)">`;
+      toast(`参考图已上传 (${Math.round(r.size / 1024)} KB)`);
+    } catch (err) {
+      $("#fe").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "📤 上传图片";
+    }
+  });
+
+  $("#fsave").addEventListener("click", async () => {
+    const sidVal = $("#s_set").value;
+    const body = {
+      title: $("#s_title").value, focal: $("#s_focal").value, camera: $("#s_camera").value,
+      camera_params: $("#s_params").value, shot_size: $("#s_size").value,
+      aspect: $("#s_aspect").value, duration_min: Number($("#s_min").value) || 10,
+      composition: $("#s_composition").value, pose: $("#s_pose").value,
+      guide: $("#s_guide").value, pose_type: $("#s_pose_type").value,
+      ref_image: $("#s_ref").value.trim(), set_id: sidVal ? +sidVal : null,
+    };
+    try {
+      if (sh) await api("PUT", "/api/shots/" + sh.id, body);
+      else await api("POST", `/api/plans/${curPlan.id}/shots`, body);
+      closeModal();
+      toast(sh ? "分镜已更新" : "分镜已添加");
+      openPlan(curPlan.id);
+    } catch (e) { $("#fe").textContent = e.message; }
+  });
+}
+
+function setForm(s) {
+  showModal(`
+    <h2>${s ? "编辑这一套" : "新增一套（风格 / 服装）"}</h2>
+    ${field("套系名称 *", "t_name", s?.name, 0, "如：第一套 · 还原（常服）")}
+    <div class="form-2col">
+      <div><label for="t_lt">默认打光预设</label><select id="t_lt">${LIGHTING_OPTS.map(([v, t]) => `<option value="${v}" ${(s?.lighting_type || "generic") === v ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+      <div>${field("预计拍摄耗时（分钟）", "t_min", s?.duration_min ?? 45, 0, "45")}</div>
+    </div>
+    ${field("打光与氛围说明", "t_desc", s?.lighting_desc, 1, "主光、轮廓光、色温、光比、道具氛围…")}
+    <div class="err" id="fe"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="fsave" type="button">保存</button>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `);
+  $("#fsave").addEventListener("click", async () => {
+    const body = {
+      name: $("#t_name").value, lighting_type: $("#t_lt").value,
+      lighting_desc: $("#t_desc").value, duration_min: Number($("#t_min").value) || 45,
+    };
+    try {
+      if (s) await api("PUT", "/api/sets/" + s.id, body);
+      else await api("POST", `/api/plans/${curPlan.id}/sets`, body);
+      closeModal();
+      toast(s ? "套系已更新" : "新套系已添加");
+      openPlan(curPlan.id);
+    } catch (e) { $("#fe").textContent = e.message; }
+  });
+}
+
+/* ---------- API 设置（BYOK） ---------- */
+let apiPresets = {};
+async function apiSettingsForm() {
+  let d;
+  try { d = await api("GET", "/api/settings/api"); } catch (e) { toast(e.message, true); return; }
+  apiPresets = d.presets;
+  const cur = d.settings || {
+    provider: "deepseek", base_url: apiPresets.deepseek.base_url,
+    model: apiPresets.deepseek.model, has_key: false, key_masked: "",
+  };
+  showModal(`
+    <h2>⚙️ API 设置（自带 Key / BYOK）</h2>
+    <p class="muted">AI 生成使用你自己的 API Key，费用记在你自己的服务商账户上。Key 经服务端主密钥加密存库，绝不回传明文。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次。</p>
+    <p class="muted" style="color:var(--accent)">💡 提示：本服务器位于中国大陆，推荐优先选用 <b>DeepSeek / 硅基流动 / 阿里云百炼 / Kimi / 智谱</b> 等国内直连服务商，响应更快且稳定。</p>
+    <label for="a_provider">服务商</label>
+    <select id="a_provider">
+      ${Object.entries(apiPresets).map(([v, pr]) => `<option value="${v}" ${cur.provider === v ? "selected" : ""}>${esc(pr.label)}</option>`).join("")}
+    </select>
+    ${field("Base URL（须 https://）", "a_base", cur.base_url)}
+    ${field("模型名", "a_model", cur.model)}
+    <label for="a_key">API Key${cur.has_key ? `（已保存 ${esc(cur.key_masked)}，留空保持不变）` : ""}</label>
+    <input id="a_key" type="password" autocomplete="off" placeholder="${cur.has_key ? "留空不更换，填新 Key 则替换" : "粘贴你的 API Key"}">
+    <div class="err" id="ae2"></div>
+    <div id="a_msg" style="color:var(--accent);font-size:13.5px;min-height:18px"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="a_save" type="button">保存设置</button>
+      <button id="a_test" type="button">🔌 测试连接</button>
+      ${cur.has_key ? '<button class="danger" id="a_del" type="button">删除 Key</button>' : ""}
+      <span class="sp"></span>
+      <button data-close-modal type="button">关闭</button>
+    </div>
+  `);
+
+  const vals = () => ({
+    provider: $("#a_provider").value, base_url: $("#a_base").value.trim(),
+    model: $("#a_model").value.trim(), api_key: $("#a_key").value.trim(),
+  });
+  $("#a_provider").addEventListener("change", e => {
+    const pr = apiPresets[e.target.value];
+    if (pr) { $("#a_base").value = pr.base_url; $("#a_model").value = pr.model; }
+  });
+  $("#a_save").addEventListener("click", async () => {
+    $("#ae2").textContent = ""; $("#a_msg").textContent = "";
+    try {
+      await api("PUT", "/api/settings/api", vals());
+      $("#a_msg").textContent = "✅ 已加密保存。";
+      setTimeout(apiSettingsForm, 600);
+    } catch (e) { $("#ae2").textContent = e.message; }
+  });
+  $("#a_test").addEventListener("click", async () => {
+    const b = $("#a_test"); b.disabled = true; b.textContent = "测试中…";
+    $("#ae2").textContent = ""; $("#a_msg").textContent = "";
+    try {
+      const r = await api("POST", "/api/settings/api/test", vals());
+      $("#a_msg").textContent = "✅ " + r.message;
+    } catch (e) { $("#ae2").textContent = e.message; }
+    b.disabled = false; b.textContent = "🔌 测试连接";
+  });
+  if ($("#a_del")) $("#a_del").addEventListener("click", async () => {
+    if (!confirm("删除已保存的 API Key？")) return;
+    try { await api("DELETE", "/api/settings/api/key"); apiSettingsForm(); }
+    catch (e) { $("#ae2").textContent = e.message; }
+  });
+}
+
+/* ---------- AI 生成完整方案 & AI 单套续写分镜 ---------- */
+function aiGenerateForm() {
+  const styleOpts = ["还原", "甜妹", "帅气张力", "电影感", "日系清新", "暗黑战损", "日常氛围"];
+  const pref = JSON.parse(localStorage.getItem("spw_ai_pref") || "{}");
+  showModal(`
+    <h2>✨ AI 策划完整拍摄方案</h2>
+    <p class="muted">自动生成选景布景、多套造型打光、含景别/曝光参数/引导词的分镜脚本与道具清单。记忆你上次填写的场地与器材，无需重复输入。</p>
+    <div class="form-2col">
+      <div>${field("作品名", "g_work", "", 0, "如：鸣潮 / 原神 / 碧蓝档案")}</div>
+      <div>${field("角色 *（多个用逗号分隔）", "g_characters", "", 0, "如：莉莉")}</div>
+    </div>
+    ${field("服装", "g_costumes", "", 0, "如：初始常服 + 轻甲")}
+    <label>想要的风格（每种各出一套）</label>
+    <div class="row" style="margin-bottom:6px">
+      ${styleOpts.map(st => `<label style="display:inline-flex;gap:5px;align-items:center;margin:2px 8px 2px 0;cursor:pointer">
+        <input type="checkbox" class="g_style" value="${st}" ${st === "还原" ? "checked" : ""}>${st}</label>`).join("")}
+    </div>
+    ${field("自定义风格（可留空）", "g_style_free", "", 0, "如：雨夜赛博 / 复古胶片")}
+    <div class="form-2col">
+      <div>${field("拍摄地点 / 场地", "g_location", pref.location || "", 0, "如：本地影棚 / 废墟外景 / 白棚自搭")}</div>
+      <div>
+        <label for="g_models">模特人数</label>
+        <select id="g_models">
+          ${["单模特", "双模特", "单模特、双模特都拍", "多人团片"].map(v => `<option ${(pref.model_count || "单模特") === v ? "selected" : ""}>${v}</option>`).join("")}
+        </select>
+      </div>
+    </div>
+    <div class="form-2col">
+      <div>${field("相机镜头与灯光器材", "g_equip", pref.equipment || "", 0, "如：35/85 定焦，2 盏常亮灯 + 1 闪光灯")}</div>
+      <div>${field("模特经验与预算", "g_budget", pref.budget || "", 0, "如：有经验，预算 500 元内")}</div>
+    </div>
+    ${field("已有道具（可留空）", "g_props", "", 0, "如：已有假发和武器，其余请 AI 补充")}
+    ${field("其他要求（可留空）", "g_extra", "", 1, "如：偏竖构图适配小红书、突出角色反差感…")}
+    <div class="err" id="ge"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="g_go" type="button">✨ 开始策划</button>
+      <button id="g_set" type="button">⚙️ API 设置</button>
+      <span class="sp"></span>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `, true);
+
+  $("#g_set").addEventListener("click", apiSettingsForm);
+  $("#g_go").addEventListener("click", async () => {
+    const btn = $("#g_go");
+    const body = {
+      work: $("#g_work").value, characters: $("#g_characters").value,
+      costumes: $("#g_costumes").value,
+      styles: $$(".g_style:checked").map(x => x.value),
+      style_free: $("#g_style_free").value, location: $("#g_location").value,
+      model_count: $("#g_models").value, equipment: $("#g_equip").value,
+      budget: $("#g_budget").value, existing_props: $("#g_props").value,
+      extra: $("#g_extra").value,
+    };
+    if (!body.characters.trim()) { $("#ge").textContent = "请至少填写一个角色"; return; }
+    localStorage.setItem("spw_ai_pref", JSON.stringify({
+      location: body.location, model_count: body.model_count,
+      equipment: body.equipment, budget: body.budget,
+    }));
+    btn.disabled = true;
+    const t0 = Date.now();
+    const tick = setInterval(() => {
+      const s = Math.floor((Date.now() - t0) / 1000);
+      btn.textContent = `⏳ AI 策划中… 已耗时 ${s}s`;
+    }, 1000);
+    btn.textContent = "⏳ AI 策划中…";
+    $("#ge").textContent = "";
+    try {
+      const d = await api("POST", "/api/ai/generate", body);
+      clearInterval(tick);
+      closeModal();
+      toast("AI 拍摄方案已生成并入库！");
+      curPlan = d.plan;
+      renderDetail();
+    } catch (e) {
+      clearInterval(tick);
+      $("#ge").innerHTML = esc(e.message) + (e.code === "no_api_key" ? ' <a href="#" id="g_toset">前往 API 设置</a>' : "");
+      if ($("#g_toset")) $("#g_toset").addEventListener("click", ev => { ev.preventDefault(); apiSettingsForm(); });
+      btn.disabled = false;
+      btn.textContent = "✨ 开始策划";
+    }
+  });
+}
+
+function aiExpandShotsForm(plan, setObj) {
+  showModal(`
+    <h2>✨ AI 续写分镜 · ${esc(setObj.name)}</h2>
+    <p class="muted">将基于当前方案人设、打光与已有 ${setObj.shots.length} 张分镜，自动补充不重复的新创意镜头。</p>
+    <label for="ex_cnt">补充张数</label>
+    <select id="ex_cnt"><option value="3">3 张</option><option value="4" selected>4 张</option><option value="5">5 张</option></select>
+    ${field("补充方向（可选）", "ex_extra", "", 1, "如：多给几张 85mm 情绪特写和逆光轮廓镜头")}
+    <div class="err" id="exe"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="ex_go" type="button">✨ 生成并追加</button>
+      <button id="ex_set" type="button">⚙️ API 设置</button>
+      <span class="sp"></span>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `);
+  $("#ex_set").addEventListener("click", apiSettingsForm);
+  $("#ex_go").addEventListener("click", async () => {
+    const btn = $("#ex_go");
+    btn.disabled = true; btn.textContent = "⏳ 正在续写分镜…";
+    $("#exe").textContent = "";
+    try {
+      const d = await api("POST", `/api/plans/${plan.id}/sets/${setObj.id}/ai-shots`, {
+        count: +$("#ex_cnt").value, extra: $("#ex_extra").value,
+      });
+      closeModal();
+      toast(`已成功追加 ${d.added} 张新分镜！`);
+      curPlan = d.plan;
+      renderDetail();
+    } catch (e) {
+      $("#exe").textContent = e.message;
+      btn.disabled = false; btn.textContent = "✨ 生成并追加";
+    }
+  });
+}
+
+/* ---------- 方案 PDF 导出（A4 矢量排版，纯方案内容，无配置文件） ---------- */
+function buildPdfPlanHtml(p, opts) {
+  const setDiag = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
+  const hasMeta = p.shoot_date || p.location || p.call_time || p.crew || p.budget;
+  const nowStr = new Date().toLocaleDateString("zh-CN");
+  const showComposite = /合成|单人版|分饰/i.test(`${p.notes || ""} ${p.overview || ""}`) || (p.characters && p.characters.length >= 2 && p.notes);
+
+  const renderPdfShot = (sh, i) => {
+    const media = (opts.refImg && sh.ref_image)
+      ? `<img class="shot-ref-img" src="${esc(sh.ref_image)}" alt="${esc(sh.title)}">`
+      : Diagrams.storyboardSVG(sh, p);
+    return `<div class="shot">
+      <div class="shot-head">
+        <span class="shot-num">#${String(i + 1).padStart(2, "0")}</span>
+        <h4>${sh.done ? "☑ " : "☐ "}${esc(sh.title)}</h4>
+        ${sh.duration_min ? `<span class="tag meta">${sh.duration_min}m</span>` : ""}
+      </div>
+      <div class="shot-media">${media}</div>
+      <div class="shot-badges">
+        ${sh.shot_size ? `<span class="tag char">${esc(sh.shot_size)}</span>` : ""}
+        ${sh.focal ? `<span class="tag meta">${esc(sh.focal)}</span>` : ""}
+        ${sh.aspect ? `<span class="tag meta">${esc(sh.aspect)}</span>` : ""}
+        ${sh.camera_params ? `<span class="tag meta">${esc(sh.camera_params)}</span>` : ""}
+      </div>
+      <div class="kv">
+        ${sh.camera ? `<b>机位</b> ${esc(sh.camera)}<br>` : ""}
+        ${sh.composition ? `<b>构图</b> ${esc(sh.composition)}<br>` : ""}
+        ${sh.pose ? `<b>姿势</b> ${esc(sh.pose)}` : ""}
+      </div>
+      ${sh.guide ? `<div class="guide">🎤 引导词：「${esc(sh.guide)}」</div>` : ""}
+    </div>`;
+  };
+
+  return `<article class="pdf-plan">
+    <div class="pdf-header">
+      <h1>🎬 ${esc(p.title)}</h1>
+      <div class="pdf-sub">
+        ${esc(p.work || "拍摄方案")}${p.costumes ? " · " + esc(p.costumes) : ""}
+        ${p.characters.length ? " ｜ 角色：" + esc(p.characters.join(" / ")) : ""}
+        ｜ 状态：${esc(p.status)}
+        ${p.total_min ? ` ｜ 预计总耗时 ${p.total_min} 分钟` : ""}
+      </div>
+    </div>
+
+    ${hasMeta ? `<div class="callsheet-meta">
+      ${p.shoot_date ? `<div class="cs-item"><div class="cs-k">📅 拍摄日期</div><div class="cs-v">${esc(p.shoot_date)}</div></div>` : ""}
+      ${p.call_time ? `<div class="cs-item"><div class="cs-k">⏰ 集合时间</div><div class="cs-v">${esc(p.call_time)}</div></div>` : ""}
+      ${p.location ? `<div class="cs-item"><div class="cs-k">📍 场地 / 影棚</div><div class="cs-v">${esc(p.location)}</div></div>` : ""}
+      ${p.crew ? `<div class="cs-item"><div class="cs-k">👥 人员</div><div class="cs-v">${esc(p.crew)}</div></div>` : ""}
+      ${p.budget ? `<div class="cs-item"><div class="cs-k">💰 预算</div><div class="cs-v">${esc(p.budget)}</div></div>` : ""}
+    </div>` : ""}
+
+    ${(opts.overview && p.overview) ? `<div class="pdf-block">
+      <div class="pdf-section-title">方案概览</div>
+      <pre class="wrap">${esc(p.overview)}</pre>
+    </div>` : ""}
+
+    ${opts.setDiag ? `<div class="pdf-block">
+      <div class="pdf-section-title">场地与布景俯视图</div>
+      <div class="diagram-box"><div class="diagram">${Diagrams.renderDiagramSVG(setDiag)}</div></div>
+      ${p.set_desc ? `<pre class="wrap">${esc(p.set_desc)}</pre>` : ""}
+    </div>` : ""}
+
+    ${(p.sets || []).map(s => {
+      const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+      return `<div class="card">
+        <div class="pdf-section-title" style="margin-top:0">${esc(s.name)}（${s.shots.length} 镜）</div>
+        ${opts.lighting ? `<div class="pdf-block">
+          <div class="diagram-box"><div class="diagram">${Diagrams.renderDiagramSVG(lDiag)}</div></div>
+          ${s.lighting_desc ? `<pre class="wrap">${esc(s.lighting_desc)}</pre>` : ""}
+        </div>` : ""}
+        ${opts.shots && s.shots.length ? `<div class="grid" style="margin-top:8px">${s.shots.map(renderPdfShot).join("")}</div>` : ""}
+      </div>`;
+    }).join("")}
+
+    ${(opts.shots && p.loose_shots && p.loose_shots.length) ? `<div class="card">
+      <div class="pdf-section-title" style="margin-top:0">其他分镜（${p.loose_shots.length} 镜）</div>
+      <div class="grid">${p.loose_shots.map(renderPdfShot).join("")}</div>
+    </div>` : ""}
+
+    ${(opts.props && p.props && p.props.length) ? `<div class="pdf-block card">
+      <div class="pdf-section-title" style="margin-top:0">道具与筹备清单（${p.props.length} 项）</div>
+      <div class="pdf-props">
+        ${p.props.map(pr => `<div class="pdf-prop-item">${pr.done ? "☑" : "☐"} ${esc(pr.name)} <span class="muted">(${esc(pr.category)})</span></div>`).join("")}
+      </div>
+    </div>` : ""}
+
+    ${(opts.notes && (p.order_desc || p.pitfalls || p.notes)) ? `<div class="card">
+      ${p.order_desc ? `<div class="pdf-block"><div class="pdf-section-title" style="margin-top:0">拍摄顺序</div><pre class="wrap">${esc(p.order_desc)}</pre></div>` : ""}
+      ${p.pitfalls ? `<div class="pdf-block"><div class="pdf-section-title">避坑清单</div><pre class="wrap">${esc(p.pitfalls)}</pre></div>` : ""}
+      ${p.notes ? `<div class="pdf-block"><div class="pdf-section-title">备注</div>${showComposite ? `<div class="diagram-box"><div class="diagram">${Diagrams.compositeSVG(p)}</div></div>` : ""}<pre class="wrap">${esc(p.notes)}</pre></div>` : ""}
+    </div>` : ""}
+
+    <div class="pdf-footer">拍摄方案库 · 导出日期 ${nowStr}</div>
+  </article>`;
+}
+
+async function exportPlansAsPdf(planDetails, fileTitle, opts = {}) {
+  const cfg = {
+    overview: true, setDiag: true, lighting: true,
+    shots: true, refImg: true, props: true, notes: true, ...opts,
+  };
+  const area = $("#printArea");
+  area.innerHTML = planDetails.map(p => buildPdfPlanHtml(p, cfg)).join("");
+  // 等待参考图加载完毕再拉起 PDF 打印窗口
+  const imgs = [...area.querySelectorAll("img")];
+  if (imgs.length) {
+    await Promise.all(imgs.map(img => img.complete ? Promise.resolve() : new Promise(res => {
+      img.onload = res; img.onerror = res; setTimeout(res, 4000);
+    })));
+  }
+  const prevTitle = document.title;
+  document.title = fileTitle || "拍摄方案";
+  document.body.classList.add("printing-custom");
+  const cleanup = () => {
+    document.body.classList.remove("printing-custom");
+    document.title = prevTitle;
+    area.innerHTML = "";
+    window.removeEventListener("afterprint", cleanup);
+  };
+  window.addEventListener("afterprint", cleanup);
+  setTimeout(() => { window.print(); }, 60);
+}
+
+async function openPdfExportModal() {
+  let list = plans;
+  if (!list.length && !curPlan) {
+    try {
+      const d = await api("GET", "/api/plans");
+      list = d.plans || [];
+      plans = list;
+    } catch (e) { toast(e.message, true); return; }
+  }
+  if (!list.length && !curPlan) {
+    toast("当前还没有可导出的方案", true);
+    return;
+  }
+  const items = curPlan
+    ? [curPlan, ...list.filter(x => x.id !== curPlan.id)]
+    : list;
+  const preChecked = id => curPlan ? (id === curPlan.id) : true;
+
+  showModal(`
+    <h2>📄 导出方案 PDF</h2>
+    <p class="muted">将所选拍摄方案排版为 A4 矢量 PDF（含高清矢量布景图、打光图与分镜表；在系统打印弹窗选择「另存为 PDF」即可保存，不导出任何账号或配置文件）。</p>
+    <label>选择要导出的方案</label>
+    <div style="max-height:180px;overflow:auto;border:1px solid var(--line);border-radius:9px;padding:8px 10px;background:var(--card-alt)">
+      ${items.map(it => `<label style="display:flex;align-items:center;gap:8px;margin:4px 0;color:var(--ink);cursor:pointer">
+        <input type="checkbox" class="pdf_pick" value="${it.id}" ${preChecked(it.id) ? "checked" : ""}>
+        <span style="flex:1"><b>${esc(it.title)}</b> <span class="muted">${esc(it.work || "")}</span></span>
+      </label>`).join("")}
+    </div>
+    <label>导出内容板块</label>
+    <div class="row" style="margin-top:4px">
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_ov" checked> 概览与通告</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_set" checked> 布景俯视图</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_light" checked> 打光灯位图</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_shots" checked> 分镜脚本</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_ref" checked> 优先显示参考图</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_props" checked> 道具清单</label>
+      <label style="display:inline-flex;gap:5px;align-items:center;margin:2px 10px 2px 0;cursor:pointer"><input type="checkbox" id="po_notes" checked> 顺序与避坑</label>
+    </div>
+    <div class="err" id="pdf_err"></div>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" id="pdf_go" type="button">📄 生成并保存 PDF</button>
+      <button data-close-modal type="button">取消</button>
+    </div>
+  `);
+
+  $("#pdf_go").addEventListener("click", async () => {
+    const ids = $$(".pdf_pick:checked").map(x => +x.value);
+    if (!ids.length) { $("#pdf_err").textContent = "请至少选择一个方案"; return; }
+    const btn = $("#pdf_go");
+    btn.disabled = true; btn.textContent = "正在准备 PDF 排版…";
+    try {
+      const details = [];
+      for (const id of ids) {
+        if (curPlan && curPlan.id === id) details.push(curPlan);
+        else details.push((await api("GET", "/api/plans/" + id)).plan);
+      }
+      const opts = {
+        overview: $("#po_ov").checked, setDiag: $("#po_set").checked,
+        lighting: $("#po_light").checked, shots: $("#po_shots").checked,
+        refImg: $("#po_ref").checked, props: $("#po_props").checked,
+        notes: $("#po_notes").checked,
+      };
+      const fname = details.length === 1
+        ? `${details[0].title}-拍摄方案`
+        : `${me ? me.username + "-" : ""}拍摄方案合集(${details.length}份)`;
+      closeModal();
+      await exportPlansAsPdf(details, fname, opts);
+    } catch (e) {
+      $("#pdf_err").textContent = e.message;
+      btn.disabled = false; btn.textContent = "📄 生成并保存 PDF";
+    }
+  });
+}
+
+/* ---------- 顶部全局事件与启动 ---------- */
+$("#themeBtn").addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+});
+$("#brandHome").addEventListener("click", () => {
+  if (readonlyMode) return;
+  if (me) loadPlans();
+});
+$("#logoutBtn").addEventListener("click", async () => {
+  await api("POST", "/api/logout");
+  me = null;
+  toast("已退出登录");
+  renderAuth();
+});
+$("#exportBtn").addEventListener("click", () => openPdfExportModal());
+$("#aiBtn").addEventListener("click", aiGenerateForm);
+$("#apiBtn").addEventListener("click", apiSettingsForm);
+
+(async () => {
+  initTheme();
+  const m = location.pathname.match(/^\/share\/([A-Za-z0-9_-]{12,64})$/);
+  if (m) {
+    readonlyMode = true;
+    try {
+      const d = await api("GET", "/api/share/" + m[1]);
+      curPlan = d.plan;
+      document.title = `${curPlan.title} · 拍摄方案分享`;
+      renderDetail();
+    } catch (e) {
+      $("#app").innerHTML = `<div class="card empty-state">
+        <div class="big-ico">🔒</div>
+        <h3>${esc(e.message)}</h3>
+        <p class="muted">该分享链接可能已被方案作者关闭或重置。</p>
+      </div>`;
+    }
+    return;
+  }
+  try {
+    const d = await api("GET", "/api/me");
+    if (d.user) { me = d.user; await loadPlans(); }
+    else renderAuth();
+  } catch (e) {
+    renderAuth();
+  }
+})();
