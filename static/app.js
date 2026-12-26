@@ -160,19 +160,18 @@ function renderAuth(mode = "login") {
       </ul>
     </div>
     <div class="card auth-card">
-      <h2>${mode === "login" ? "登录账号" : "邀请码注册"}</h2>
-      <p class="muted">每个账号的数据完全隔离存储。${mode === "register" ? "注册后可一键导入示例方案快速体验。" : ""}</p>
+      <h2>${mode === "login" ? "登录账号" : "注册新账号"}</h2>
+      <p class="muted">每个账号的数据完全隔离存储。${mode === "register" ? "注册后可一键加载示例模板快速体验。" : ""}</p>
       <label for="au">用户名</label>
-      <input id="au" autocomplete="username" placeholder="输入用户名">
+      <input id="au" autocomplete="username" placeholder="输入用户名（2–40 位）">
       <label for="ap">密码${mode === "register" ? "（至少 8 位）" : ""}</label>
       <input id="ap" type="password" autocomplete="${mode === "login" ? "current-password" : "new-password"}" placeholder="输入密码">
-      ${mode === "register" ? '<label for="ai">邀请码</label><input id="ai" placeholder="XXXX-XXXX-XXXX" autocomplete="off">' : ""}
       <div class="err" id="ae"></div>
       <button class="primary" style="width:100%;padding:11px;margin-top:6px" id="ago" type="button">
         ${mode === "login" ? "登录进入" : "注册并进入"}
       </button>
       <p class="muted" style="text-align:center;margin-top:12px">
-        ${mode === "login" ? '还没有账号？<a href="#" id="aswitch">使用邀请码注册</a>' : '已有账号？<a href="#" id="aswitch">返回登录</a>'}
+        ${mode === "login" ? '还没有账号？<a href="#" id="aswitch">立即注册</a>' : '已有账号？<a href="#" id="aswitch">返回登录</a>'}
       </p>
     </div>
   </div>`;
@@ -189,7 +188,6 @@ function renderAuth(mode = "login") {
       const d = await api("POST", mode === "login" ? "/api/login" : "/api/register", {
         username: $("#au").value.trim(),
         password: $("#ap").value,
-        invite_code: mode === "register" ? $("#ai").value.trim() : "",
       });
       me = d.user;
       toast(mode === "login" ? `欢迎回来，${me.username}` : "注册成功！");
@@ -201,7 +199,6 @@ function renderAuth(mode = "login") {
   };
   $("#ago").addEventListener("click", submit);
   $("#ap").addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
-  if ($("#ai")) $("#ai").addEventListener("keydown", e => { if (e.key === "Enter") submit(); });
 }
 
 /* ---------- 方案列表仪表盘 ---------- */

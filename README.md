@@ -25,7 +25,7 @@
   - 用户自带 API Key，支持 **DeepSeek、硅基流动 SiliconFlow、阿里云百炼 Qwen、Moonshot Kimi、智谱 GLM、Google Gemini、OpenRouter、OpenAI 兼容接口**。
   - 支持一键生成完整多套造型方案，以及在任意已有套系中 **「✨ AI 续写分镜」** 自动补充不重复的新创意镜头。
 - **🌓 深色 / 浅色双主题 & 云端账户隔离**
-  - 邀请码注册制，所有方案与数据按账号完全隔离保存在云端 SQLite。
+  - 开箱即用直接注册（无需邀请码，内置 IP 注册频控防刷），所有方案与数据按账号完全隔离保存在云端 SQLite。
 
 ---
 
@@ -37,12 +37,9 @@
 git clone https://github.com/yizchavelove/shooting-plan-web.git
 cd shooting-plan-web
 docker compose up -d --build
-
-# 生成 5 个注册邀请码（请妥善保存，数据库仅存哈希）
-docker compose exec shooting-plan-web python3 server.py invite 5
 ```
 
-浏览器访问 `http://localhost:8080` 即可使用。
+浏览器访问 `http://localhost:8080` 即可直接注册账号并开始使用。
 
 ### 方式二：Python 3 + systemd 直接运行
 
@@ -50,14 +47,6 @@ docker compose exec shooting-plan-web python3 server.py invite 5
 
 ```bash
 PORT=8080 DB_PATH=./data/app.db python3 server.py
-```
-
-管理邀请码：
-
-```bash
-python3 server.py invite 5          # 生成 5 个一次性邀请码
-python3 server.py invite-list       # 查看邀请码使用状态
-python3 server.py invite-revoke <id> # 作废未使用的邀请码
 ```
 
 ---
@@ -103,6 +92,7 @@ server {
 | `DB_PATH` | `./data/app.db` | SQLite 数据库路径（上传参考图存于同级 `uploads/`） |
 | `COOKIE_SECURE` | `0` | 启用 HTTPS 反代后设为 `1` |
 | `SESSION_DAYS` | `30` | 登录态有效期（天） |
+| `REGISTER_HOURLY_LIMIT` | `10` | 单 IP 每小时允许注册账号上限（防刷，设 `0` 关闭） |
 | `APP_SECRET` | 自动生成 | 加密用户 BYOK API Key 的主密钥（未设时持久化至 `data/.secret`） |
 | `AI_DAILY_LIMIT` | `30` | 每用户每日 AI 生成/续写上限 |
 | `ALLOW_PRIVATE_API` | `0` | 仅本地测试内网模型时设 `1`，公开部署保持 `0` |

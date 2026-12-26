@@ -48,11 +48,13 @@ LIGHTING_TYPES = byok.LIGHTING_TYPES
 SHOT_SIZES = byok.SHOT_SIZES
 ASPECTS = byok.ASPECTS
 
-# 线程安全的登录失败限速：按用户名 + 客户端 IP 双维限速
+# 线程安全的登录失败限速 + 注册频率限制
 _login_lock = threading.Lock()
 _login_fails_user = {}
 _login_fails_ip = {}
+_reg_by_ip = {}
 _last_session_gc = 0.0
+REGISTER_HOURLY_LIMIT = int(os.environ.get("REGISTER_HOURLY_LIMIT", "10"))
 
 # 静态文件缓存：{rel_path: (mtime_ns, raw_bytes, gz_bytes, etag, mime)}
 _static_lock = threading.Lock()
@@ -130,13 +132,6 @@ def init_db():
         user_id INTEGER NOT NULL,
         name TEXT NOT NULL, category TEXT DEFAULT '必备',
         done INTEGER DEFAULT 0, sort INTEGER DEFAULT 0);
-    CREATE TABLE IF NOT EXISTS invite_codes(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        code_hash TEXT UNIQUE NOT NULL,
-        created_at INTEGER NOT NULL,
-        used_by INTEGER REFERENCES users(id),
-        used_at INTEGER,
-        revoked INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS api_settings(
         user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
         provider TEXT NOT NULL DEFAULT 'gemini',
@@ -272,48 +267,24 @@ def _clear_login_fail(username):
         _login_fails_user.pop(username, None)
 
 
-# ---------- 邀请码（一次性，库里只存哈希） ----------
-def _invite_hash(code):
-    norm = re.sub(r"[^A-Za-z0-9]", "", code or "").upper()
-    return hashlib.sha256(norm.encode()).hexdigest()
+def _check_register_rate(ip):
+    if REGISTER_HOURLY_LIMIT <= 0:
+        return False
+    now = time.time()
+    with _login_lock:
+        if len(_reg_by_ip) > 500:
+            for k in list(_reg_by_ip):
+                _reg_by_ip[k] = [t for t in _reg_by_ip[k] if now - t < 3600]
+                if not _reg_by_ip[k]:
+                    _reg_by_ip.pop(k, None)
+        recent = [t for t in _reg_by_ip.get(ip, []) if now - t < 3600]
+        _reg_by_ip[ip] = recent
+        return len(recent) >= REGISTER_HOURLY_LIMIT
 
 
-def make_invite_codes(count=1):
-    init_db()
-    alphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
-    conn = db()
-    codes = []
-    for _ in range(count):
-        raw = "".join(secrets.choice(alphabet) for _ in range(12))
-        code = "-".join(raw[i:i + 4] for i in range(0, 12, 4))
-        conn.execute("INSERT INTO invite_codes(code_hash,created_at) VALUES(?,?)",
-                     (_invite_hash(code), int(time.time())))
-        codes.append(code)
-    conn.commit()
-    conn.close()
-    return codes
-
-
-def invite_cli(argv):
-    init_db()
-    conn = db()
-    if len(argv) >= 2 and argv[1] == "invite":
-        n = int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else 1
-        for c in make_invite_codes(n):
-            print(c)
-    elif len(argv) >= 2 and argv[1] == "invite-list":
-        for r in conn.execute(
-            "SELECT i.id,i.created_at,i.used_at,i.revoked,u.username FROM invite_codes i "
-            "LEFT JOIN users u ON u.id=i.used_by ORDER BY i.id"):
-            state = "已作废" if r["revoked"] else ("已用 by " + r["username"] if r["used_at"] else "可用")
-            print(r["id"], state, time.strftime("%Y-%m-%d %H:%M", time.localtime(r["created_at"])))
-    elif len(argv) >= 3 and argv[1] == "invite-revoke":
-        conn.execute("UPDATE invite_codes SET revoked=1 WHERE id=? AND used_at IS NULL", (argv[2],))
-        conn.commit()
-        print("已作废邀请码 id=" + argv[2])
-    else:
-        print("用法: python3 server.py invite [数量] | invite-list | invite-revoke <id>")
-    conn.close()
+def _record_register(ip):
+    with _login_lock:
+        _reg_by_ip.setdefault(ip, []).append(time.time())
 
 
 # ---------- 种子数据 & 完整方案写入 ----------
@@ -838,28 +809,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": "用户名需 2–40 位（字母/数字/中文/._-）"}, 400)
         if len(password) < 8:
             return self.send_json({"error": "密码至少 8 位"}, 400)
-        invite_code = clean_str(data.get("invite_code"), 64)
-        if not invite_code:
-            return self.send_json({"error": "注册需要邀请码"}, 400)
+        ip = self._client_ip()
+        if _check_register_rate(ip):
+            return self.send_json({"error": "注册过于频繁，请稍后再试"}, 429)
         conn = db()
         try:
-            inv = conn.execute(
-                "SELECT id FROM invite_codes WHERE code_hash=? AND used_at IS NULL AND revoked=0",
-                (_invite_hash(invite_code),)).fetchone()
-            if not inv:
-                conn.close()
-                return self.send_json({"error": "邀请码无效或已被使用"}, 403)
             cur = conn.execute(
                 "INSERT INTO users(username,pw_hash,created_at) VALUES(?,?,?)",
                 (username, hash_password(password), int(time.time())))
             user_id = cur.lastrowid
-            cur2 = conn.execute(
-                "UPDATE invite_codes SET used_by=?,used_at=? WHERE id=? AND used_at IS NULL",
-                (user_id, int(time.time()), inv["id"]))
-            if cur2.rowcount != 1:
-                conn.rollback()
-                conn.close()
-                return self.send_json({"error": "邀请码无效或已被使用"}, 403)
             token = create_session(conn, user_id)
             conn.commit()
         except sqlite3.IntegrityError:
@@ -867,6 +825,7 @@ class Handler(BaseHTTPRequestHandler):
             conn.close()
             return self.send_json({"error": "用户名已被注册"}, 409)
         conn.close()
+        _record_register(ip)
         return self.send_json({"user": {"id": user_id, "username": username}},
                               201, [("Set-Cookie", self.session_cookie(token))])
 
@@ -1757,7 +1716,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        invite_cli(sys.argv)
-    else:
-        main()
+    main()

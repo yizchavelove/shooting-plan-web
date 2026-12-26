@@ -22,8 +22,6 @@ if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; 
   echo "==> 检测到 Docker，用 docker compose 启动"
   docker compose up -d --build
   sleep 2
-  echo "==> 生成 5 个邀请码（请保存好）"
-  docker compose exec -T shooting-plan-web python3 server.py invite 5
 else
   echo "==> 没检测到 Docker，用 Python + systemd 启动"
   command -v python3 >/dev/null 2>&1 || { echo "需要先装 python3"; exit 1; }
@@ -42,10 +40,8 @@ EOF
   systemctl daemon-reload
   systemctl enable --now shooting-plan-web
   sleep 2
-  echo "==> 生成 5 个邀请码（请保存好）"
-  python3 server.py invite 5
 fi
 IP=$(curl -s --max-time 5 ifconfig.me || hostname -I | awk '{print $1}')
 echo ""
-echo "✅ 部署完成，打开 http://$IP:8080 用上面的邀请码注册"
+echo "✅ 部署完成，打开 http://$IP:8080 即可直接注册账号开始使用"
 echo "   若打不开，检查云服务器安全组/防火墙是否放行 8080 端口"
