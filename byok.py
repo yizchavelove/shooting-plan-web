@@ -818,7 +818,7 @@ def build_prompt(form):
         "set_desc": "选景与布景：场地、各区域布置、家具道具摆放、省搭建时间的办法",
         "order_desc": "拍摄顺序（分步含建议时长）",
         "pitfalls": "避坑清单（每行一条）",
-        "notes": "备注；如单双模特都拍，写单人分饰合成拍法",
+        "notes": "补充备注（换装衔接、备用方案、现场协同要点等）",
         "sets": [{
             "name": "第一套 · 风格名（服装）",
             "lighting_type": "|".join(LIGHTING_TYPES) + " 之一",

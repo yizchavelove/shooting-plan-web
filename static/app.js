@@ -434,7 +434,6 @@ function renderDetail() {
   const setDiag = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
   const pct = p.shot_total ? Math.round(p.shot_done / p.shot_total * 100) : 0;
   const sec = (t, body) => body ? `<h3>${t}</h3><pre class="wrap">${esc(body)}</pre>` : "";
-  const showComposite = /合成|单人版|分饰/i.test(`${p.notes || ""} ${p.overview || ""}`) || (p.characters && p.characters.length >= 2 && p.notes);
 
   const hasMeta = p.shoot_date || p.location || p.call_time || p.crew || p.budget;
 
@@ -624,8 +623,7 @@ function renderDetail() {
   ${(p.order_desc || p.pitfalls || p.notes) ? `<div class="card">
     ${sec("⏱ 拍摄顺序", p.order_desc)}
     ${sec("⚠️ 避坑清单", p.pitfalls)}
-    ${p.notes ? `<h3>📝 备注${showComposite ? " / 单人合成说明" : ""}</h3>
-      ${showComposite ? `<div class="diagram-box"><div class="diagram">${Diagrams.compositeSVG(p)}</div></div>` : ""}
+    ${p.notes ? `<h3>📝 备注</h3>
       <pre class="wrap">${esc(p.notes)}</pre>` : ""}
   </div>` : ""}`;
 
@@ -2155,7 +2153,6 @@ function buildPdfPlanHtml(p, opts) {
   const setDiag = Diagrams.parseDiagram(p.diagram_json, () => Diagrams.defaultSetDiagram(p));
   const hasMeta = p.shoot_date || p.location || p.call_time || p.crew || p.budget;
   const nowStr = new Date().toLocaleDateString("zh-CN");
-  const showComposite = /合成|单人版|分饰/i.test(`${p.notes || ""} ${p.overview || ""}`) || (p.characters && p.characters.length >= 2 && p.notes);
 
   const renderPdfShot = (sh, i) => {
     const media = (opts.refImg && sh.ref_image)
@@ -2258,7 +2255,7 @@ function buildPdfPlanHtml(p, opts) {
     ${(opts.notes && (p.order_desc || p.pitfalls || p.notes)) ? `<div class="card">
       ${p.order_desc ? `<div class="pdf-block"><div class="pdf-section-title" style="margin-top:0">拍摄顺序</div><pre class="wrap">${esc(p.order_desc)}</pre></div>` : ""}
       ${p.pitfalls ? `<div class="pdf-block"><div class="pdf-section-title">避坑清单</div><pre class="wrap">${esc(p.pitfalls)}</pre></div>` : ""}
-      ${p.notes ? `<div class="pdf-block"><div class="pdf-section-title">备注</div>${showComposite ? `<div class="diagram-box"><div class="diagram">${Diagrams.compositeSVG(p)}</div></div>` : ""}<pre class="wrap">${esc(p.notes)}</pre></div>` : ""}
+      ${p.notes ? `<div class="pdf-block"><div class="pdf-section-title">备注</div><pre class="wrap">${esc(p.notes)}</pre></div>` : ""}
     </div>` : ""}
 
     <div class="pdf-footer">拍摄方案库 · 导出日期 ${nowStr}</div>
