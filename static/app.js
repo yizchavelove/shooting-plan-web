@@ -33,17 +33,30 @@ const SHOT_SIZE_OPTS = ["", "全景", "全身", "中景", "半身", "近景", "�
 const ASPECT_OPTS = ["3:4", "4:3", "16:9", "9:16", "1:1"];
 
 /* ---------- 通用工具：Toast、API、主题、图片压缩 ---------- */
-function toast(msg, isErr = false) {
+function toast(msg, isErr = false, durationMs = 0) {
   const box = $("#toasts");
   const el = document.createElement("div");
   el.className = "toast" + (isErr ? " err" : "");
   el.textContent = msg;
   box.appendChild(el);
+  const wait = durationMs || (String(msg).length > 36 ? 5500 : 2800);
   setTimeout(() => {
     el.style.opacity = "0";
     el.style.transition = "opacity .25s ease";
     setTimeout(() => el.remove(), 260);
-  }, 2600);
+  }, wait);
+}
+
+let lastAiUsage = null; // { planId, action, usage }
+function formatAiUsageShort(u) {
+  if (!u || !u.total_tokens) return "";
+  const tot = Number(u.total_tokens).toLocaleString();
+  const inp = Number(u.input_tokens || 0).toLocaleString();
+  const out = Number(u.output_tokens || 0).toLocaleString();
+  const reason = u.reasoning_tokens ? `，含思考 ${Number(u.reasoning_tokens).toLocaleString()}` : "";
+  const cost = u.cost_text ? ` · 费用 ${u.cost_text}` : "";
+  const sec = u.elapsed_ms ? ` · ${(u.elapsed_ms / 1000).toFixed(1)}s` : "";
+  return `共 ${tot} tokens（输入 ${inp} / 输出 ${out}${reason}）${cost}${sec}`;
 }
 
 async function api(method, path, body) {
@@ -426,6 +439,11 @@ function renderDetail() {
   const hasMeta = p.shoot_date || p.location || p.call_time || p.crew || p.budget;
 
   $("#app").innerHTML = `
+  ${(!readonlyMode && lastAiUsage && lastAiUsage.planId === p.id && lastAiUsage.usage) ? `<div class="share-banner no-print" id="aiUsageBar" style="background:linear-gradient(90deg,rgba(47,125,87,.12),rgba(46,109,164,.10));border-color:rgba(47,125,87,.35)">
+    <span>📊 <b>本轮 AI 消耗</b>（${esc(lastAiUsage.action)} · ${esc(lastAiUsage.usage.model || "")}）：${esc(formatAiUsageShort(lastAiUsage.usage) || "接口未返回 token 用量")}</span>
+    <span class="sp"></span>
+    <button class="sm" id="closeAiUsageBar" type="button">知道了</button>
+  </div>` : ""}
   ${readonlyMode ? `<div class="share-banner no-print">
     <span>🔗 <b>只读分享视图</b>（模特 / 妆娘 / 团队协作用）— 可直接进入手机现场模式或导出方案 PDF</span>
     <span class="sp"></span>
@@ -613,6 +631,11 @@ function renderDetail() {
 
   // 绑定事件
   const reload = () => openPlan(p.id);
+  if ($("#closeAiUsageBar")) $("#closeAiUsageBar").addEventListener("click", () => {
+    lastAiUsage = null;
+    const bar = $("#aiUsageBar");
+    if (bar) bar.remove();
+  });
   if ($("#back")) $("#back").addEventListener("click", loadPlans);
   if ($("#onsiteBtn")) $("#onsiteBtn").addEventListener("click", () => openOnsite(0));
   if ($("#osBtnTop")) $("#osBtnTop").addEventListener("click", () => openOnsite(0));
@@ -1474,9 +1497,10 @@ async function apiSettingsForm(onBack = null, initialProvider = null) {
   const selectedProv = (initialProvider && apiPresets[initialProvider]) ? initialProvider : activeProv;
   const savedKeysList = Object.entries(savedProviders).filter(([k, v]) => apiPresets[k] && v && v.has_key);
 
+  const todayTok = (d.today_input_tokens || 0) + (d.today_output_tokens || 0);
   showModal(`
     <h2>⚙️ API 设置（自带 Key / BYOK）</h2>
-    <p class="muted">每个平台独立加密保存各自的 API Key、Base URL 与模型，切换平台互不覆盖、绝不混用。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次。</p>
+    <p class="muted">每个平台独立加密保存各自的 API Key、Base URL 与模型，切换平台互不覆盖、绝不混用。今日已用 <b>${d.used_today}/${d.daily_limit}</b> 次${todayTok > 0 ? ` · 今日累计消耗 <b>${todayTok.toLocaleString()}</b> tokens` : ""}。</p>
     ${savedKeysList.length ? `<div class="row" style="margin:6px 0 10px;gap:6px;align-items:center">
       <span class="muted" style="font-size:12px">已存 Key 平台：</span>
       ${savedKeysList.map(([k, v]) => {
@@ -1683,8 +1707,9 @@ function syncAiJobUI() {
   const doneBox = $("#g_last_done");
   if (doneBox) {
     if (!aiJob.running && aiJob.lastPlan) {
+      const uTxt = aiJob.lastPlan.usage ? formatAiUsageShort(aiJob.lastPlan.usage) : "";
       doneBox.innerHTML = `<div class="row" style="margin:6px 0 10px;padding:8px 10px;border-radius:10px;background:var(--bg2,rgba(127,127,127,.08));align-items:center">
-        <span style="font-size:13px">✅ 最近已生成：<b>${esc(aiJob.lastPlan.title || "新方案")}</b></span>
+        <span style="font-size:13px">✅ 最近已生成：<b>${esc(aiJob.lastPlan.title || "新方案")}</b>${uTxt ? `<br><span class="muted" style="font-size:12px">📊 ${esc(uTxt)}</span>` : ""}</span>
         <span class="sp"></span>
         <button class="sm" id="g_open_last" type="button">查看该方案</button>
       </div>`;
@@ -1800,11 +1825,13 @@ function aiGenerateForm() {
       clearInterval(aiJob.tickId);
       aiJob.tickId = null;
       aiJob.running = false;
-      aiJob.lastPlan = d.plan ? { id: d.plan.id, title: d.plan.title } : null;
+      aiJob.lastPlan = d.plan ? { id: d.plan.id, title: d.plan.title, usage: d.usage || null } : null;
+      if (d.plan && d.usage) lastAiUsage = { planId: d.plan.id, action: "AI 策划完整方案", usage: d.usage };
       syncAiJobUI();
       if (!me) return;
       if ($("#g_go")) closeModal(true);
-      toast("✨ AI 拍摄方案已生成并入库！");
+      const uShort = formatAiUsageShort(d.usage);
+      toast("✨ AI 拍摄方案已生成！" + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 6500);
       curPlan = d.plan;
       renderDetail();
     } catch (e) {
@@ -1884,8 +1911,10 @@ function aiExpandShotsForm(plan, setObj) {
       aiExpandJob.running = false;
       delete aiExpandDrafts[key];
       if (!me) return;
+      if (d.plan && d.usage) lastAiUsage = { planId: d.plan.id, action: "AI 续写分镜", usage: d.usage };
       if ($("#ex_go")) closeModal(true);
-      toast(`已成功追加 ${d.added} 张新分镜！`);
+      const uShort = formatAiUsageShort(d.usage);
+      toast(`已成功追加 ${d.added} 张新分镜！` + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 6500);
       curPlan = d.plan;
       renderDetail();
     } catch (e) {
@@ -2064,9 +2093,11 @@ function aiAddSetForm(plan) {
       clearAiSetDraft(plan.id);
       syncAiSetJobUI();
       if (!me) return;
+      if (d.plan && d.usage) lastAiUsage = { planId: d.plan.id, action: `AI 生成新套系 · ${d.set_name || ""}`, usage: d.usage };
       if ($("#as_go")) closeModal(true);
       const propMsg = d.added_props ? `、${d.added_props} 项新道具` : "";
-      toast(`✨ 已生成「${d.set_name}」（${d.added_shots} 张分镜${propMsg}）！`);
+      const uShort = formatAiUsageShort(d.usage);
+      toast(`✨ 已生成「${d.set_name}」（${d.added_shots} 张分镜${propMsg}）！` + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 6500);
       curPlan = d.plan;
       renderDetail();
       if (d.set_id) {

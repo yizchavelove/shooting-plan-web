@@ -185,6 +185,8 @@ def init_db():
         _ensure_column(conn, "shots", col, col_def)
 
     _ensure_column(conn, "props", "style_tag", "TEXT DEFAULT ''")
+    _ensure_column(conn, "ai_usage", "input_tokens", "INTEGER DEFAULT 0")
+    _ensure_column(conn, "ai_usage", "output_tokens", "INTEGER DEFAULT 0")
 
     # 非破坏性迁移：将历史单平台 api_settings 的 Key 自动归入对应平台的独立记录
     conn.execute(
@@ -1477,7 +1479,7 @@ class Handler(BaseHTTPRequestHandler):
             "SELECT * FROM api_provider_keys WHERE user_id=? ORDER BY updated_at DESC",
             (user_id,)).fetchall()
         today = time.strftime("%Y-%m-%d")
-        used = conn.execute("SELECT count FROM ai_usage WHERE user_id=? AND day=?",
+        used = conn.execute("SELECT count, input_tokens, output_tokens FROM ai_usage WHERE user_id=? AND day=?",
                             (user_id, today)).fetchone()
         providers = {}
         for pr in prows:
@@ -1501,6 +1503,8 @@ class Handler(BaseHTTPRequestHandler):
             "presets": byok.PROVIDER_PRESETS,
             "daily_limit": AI_DAILY_LIMIT,
             "used_today": used["count"] if used else 0,
+            "today_input_tokens": (used["input_tokens"] or 0) if used else 0,
+            "today_output_tokens": (used["output_tokens"] or 0) if used else 0,
             "settings": None,
             "providers": providers,
         }
@@ -1659,6 +1663,23 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         conn.close()
 
+    def _record_ai_tokens(self, user_id, today, usage):
+        if not usage:
+            return
+        in_tok = int(usage.get("input_tokens") or 0)
+        out_tok = int(usage.get("output_tokens") or 0)
+        if in_tok <= 0 and out_tok <= 0:
+            return
+        conn = db()
+        conn.execute(
+            "INSERT INTO ai_usage(user_id,day,count,input_tokens,output_tokens) VALUES(?,?,0,?,?) "
+            "ON CONFLICT(user_id,day) DO UPDATE SET "
+            "input_tokens=COALESCE(input_tokens,0)+excluded.input_tokens,"
+            "output_tokens=COALESCE(output_tokens,0)+excluded.output_tokens",
+            (user_id, today, in_tok, out_tok))
+        conn.commit()
+        conn.close()
+
     def api_test_api_settings(self):
         data = self.read_json() or {}
         conn = db()
@@ -1673,12 +1694,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": e.message, "code": e.code}, e.status)
         conn.close()
         try:
-            byok.call_model(provider, base_url, model, api_key,
-                            '只回复 JSON：{"ok": true}', max_tokens=1024, timeout=60)
+            _, usage = byok.call_model_with_usage(
+                provider, base_url, model, api_key,
+                '只回复 JSON：{"ok": true}', max_tokens=1024, timeout=60)
         except AIError as e:
             return self.send_json({"error": "连接测试失败：" + e.message,
                                    "code": e.code}, e.status)
-        return self.send_json({"ok": True, "message": f"连接成功，模型 {model} 可用。"})
+        brief = byok.format_usage_brief(usage)
+        return self.send_json({
+            "ok": True,
+            "message": f"连接成功，模型 {model} 可用。" + (f" 本次测试：{brief}" if brief else ""),
+            "usage": usage,
+        })
 
     def api_list_api_models(self):
         data = self.read_json() or {}
@@ -1742,19 +1769,23 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"error": f"今天的 AI 生成次数已达上限（{AI_DAILY_LIMIT} 次/天），明天再来。",
                  "code": "daily_limit"}, 429)
+        usage = None
         try:
-            text = byok.call_model(provider, base_url, model, api_key,
-                                   byok.build_prompt(form), timeout=120)
-            plan = byok.clean_generated_plan(byok.extract_json(text), form)
+            text, usage = byok.call_model_with_usage(
+                provider, base_url, model, api_key,
+                byok.build_prompt(form), timeout=120)
+            self._record_ai_tokens(user["id"], today, usage)
+            parsed = byok.extract_json(text, finish_reason=usage.get("finish_reason", ""), usage=usage)
+            plan = byok.clean_generated_plan(parsed, form)
         except AIError as e:
             self._refund_ai_quota(user["id"], today)
-            return self.send_json({"error": e.message, "code": e.code}, e.status)
+            return self.send_json({"error": e.message, "code": e.code, "usage": usage}, e.status)
         conn = db()
         plan_id = insert_full_plan(conn, user["id"], plan)
         conn.commit()
         d = plan_detail(conn, plan_id, user["id"])
         conn.close()
-        return self.send_json({"plan": d}, 201)
+        return self.send_json({"plan": d, "usage": usage}, 201)
 
     def api_ai_expand_shots(self, plan_id, set_id):
         data = self.read_json() or {}
@@ -1783,18 +1814,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"error": f"今天的 AI 生成次数已达上限（{AI_DAILY_LIMIT} 次/天），明天再来。",
                  "code": "daily_limit"}, 429)
+        usage = None
         try:
             prompt = byok.build_expand_shots_prompt(
                 plan, target_set, target_set["shots"], count=count, extra=extra)
-            text = byok.call_model(provider, base_url, model, api_key, prompt, timeout=120)
-            parsed = byok.extract_json(text)
+            text, usage = byok.call_model_with_usage(
+                provider, base_url, model, api_key, prompt, timeout=120)
+            self._record_ai_tokens(user["id"], today, usage)
+            parsed = byok.extract_json(text, finish_reason=usage.get("finish_reason", ""), usage=usage)
             default_pose = "duo" if len(plan["characters"]) > 1 else "single"
             new_shots = byok.clean_generated_shots(parsed.get("shots"), default_pose=default_pose, limit=count)
             if not new_shots:
                 raise AIError("模型没有返回有效分镜，请重试一次。", 502, "empty_shots")
         except AIError as e:
             self._refund_ai_quota(user["id"], today)
-            return self.send_json({"error": e.message, "code": e.code}, e.status)
+            return self.send_json({"error": e.message, "code": e.code, "usage": usage}, e.status)
         conn = db()
         sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM shots WHERE plan_id=?",
                             (plan_id,)).fetchone()["s"]
@@ -1811,7 +1845,7 @@ class Handler(BaseHTTPRequestHandler):
         conn.commit()
         d = plan_detail(conn, plan_id, user["id"])
         conn.close()
-        return self.send_json({"plan": d, "added": len(new_shots)}, 201)
+        return self.send_json({"plan": d, "added": len(new_shots), "usage": usage}, 201)
 
     def api_ai_add_set(self, plan_id):
         data = self.read_json() or {}
@@ -1845,13 +1879,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(
                 {"error": f"今天的 AI 生成次数已达上限（{AI_DAILY_LIMIT} 次/天），明天再来。",
                  "code": "daily_limit"}, 429)
+        usage = None
         try:
             prompt = byok.build_add_set_prompt(plan, req)
-            text = byok.call_model(provider, base_url, model, api_key, prompt, timeout=120)
-            new_set = byok.clean_generated_set(byok.extract_json(text), plan, req)
+            text, usage = byok.call_model_with_usage(
+                provider, base_url, model, api_key, prompt, timeout=120)
+            self._record_ai_tokens(user["id"], today, usage)
+            parsed = byok.extract_json(text, finish_reason=usage.get("finish_reason", ""), usage=usage)
+            new_set = byok.clean_generated_set(parsed, plan, req)
         except AIError as e:
             self._refund_ai_quota(user["id"], today)
-            return self.send_json({"error": e.message, "code": e.code}, e.status)
+            return self.send_json({"error": e.message, "code": e.code, "usage": usage}, e.status)
         conn = db()
         set_sort = conn.execute("SELECT COALESCE(MAX(sort),-1)+1 s FROM plan_sets WHERE plan_id=?",
                                 (plan_id,)).fetchone()["s"]
@@ -1899,6 +1937,7 @@ class Handler(BaseHTTPRequestHandler):
             "set_name": new_set["name"],
             "added_shots": len(new_set["shots"]),
             "added_props": added_props,
+            "usage": usage,
         }, 201)
 
 def main():

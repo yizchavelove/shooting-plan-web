@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import socket
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -488,45 +489,254 @@ def _extract_text(provider, data):
     return text
 
 
-def call_model(provider, base_url, model, api_key, prompt, max_tokens=8192,
-               timeout=120):
-    """调用用户自己的模型，返回文本。调用前先做 SSRF 校验，并自动适配各平台参数差异。"""
+def _extract_finish_reason(provider, data):
+    if provider == "gemini":
+        cands = data.get("candidates") or []
+        return str((cands[0].get("finishReason") if cands else "") or "").lower()
+    if provider == "anthropic":
+        return str(data.get("stop_reason") or "").lower()
+    choices = data.get("choices") or []
+    return str((choices[0].get("finish_reason") if choices else "") or "").lower()
+
+
+def _extract_usage(provider, data):
+    in_tok = out_tok = total_tok = cached_tok = reason_tok = 0
+    exact_usd = None
+    if provider == "gemini":
+        u = data.get("usageMetadata") or {}
+        in_tok = int(u.get("promptTokenCount") or 0)
+        cand_tok = int(u.get("candidatesTokenCount") or 0)
+        reason_tok = int(u.get("thoughtsTokenCount") or 0)
+        out_tok = cand_tok + reason_tok
+        cached_tok = int(u.get("cachedContentTokenCount") or 0)
+        total_tok = int(u.get("totalTokenCount") or (in_tok + out_tok))
+    elif provider == "anthropic":
+        u = data.get("usage") or {}
+        base_in = int(u.get("input_tokens") or 0)
+        cache_create = int(u.get("cache_creation_input_tokens") or 0)
+        cached_tok = int(u.get("cache_read_input_tokens") or 0)
+        in_tok = base_in + cache_create + cached_tok
+        out_tok = int(u.get("output_tokens") or 0)
+        total_tok = in_tok + out_tok
+    else:
+        u = data.get("usage") or {}
+        in_tok = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+        out_tok = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+        total_tok = int(u.get("total_tokens") or (in_tok + out_tok))
+        ptd = u.get("prompt_tokens_details") or {}
+        ctd = u.get("completion_tokens_details") or {}
+        cached_tok = int(u.get("prompt_cache_hit_tokens") or ptd.get("cached_tokens") or 0)
+        reason_tok = int(ctd.get("reasoning_tokens") or 0)
+        if isinstance(u.get("cost"), (int, float)) and u["cost"] >= 0:
+            exact_usd = float(u["cost"])
+    if total_tok == 0 and (in_tok or out_tok):
+        total_tok = in_tok + out_tok
+    return {
+        "input_tokens": max(0, in_tok),
+        "output_tokens": max(0, out_tok),
+        "cached_tokens": max(0, min(cached_tok, in_tok)),
+        "reasoning_tokens": max(0, reason_tok),
+        "total_tokens": max(0, total_tok),
+        "exact_usd": exact_usd,
+    }
+
+
+def _lookup_price_per_m(provider, model):
+    """返回 (currency, symbol, input_per_1m, output_per_1m, cached_input_per_1m) 或 None。"""
+    m = (model or "").lower().strip()
+    short_m = m.split("/", 1)[1] if "/" in m else m
+    p = (provider or "").lower()
+
+    # 国内人民币计价平台（元 / 百万 tokens）
+    if p == "deepseek" or (p != "openrouter" and "deepseek" in short_m and p in ("deepseek", "siliconflow", "dashscope", "volcengine")):
+        if "flash" in short_m or "chat" in short_m:
+            return ("CNY", "¥", 2.0, 3.0, 0.2)
+        return ("CNY", "¥", 2.0, 8.0, 0.5)
+    if p == "dashscope" or ("qwen" in short_m and p in ("dashscope", "siliconflow")):
+        if "flash" in short_m or "turbo" in short_m:
+            return ("CNY", "¥", 0.3, 0.6, 0.06)
+        if "max" in short_m:
+            return ("CNY", "¥", 2.4, 9.6, 0.48)
+        if "plus" in short_m:
+            return ("CNY", "¥", 0.8, 2.0, 0.16)
+        if "8b" in short_m or "7b" in short_m:
+            return ("CNY", "¥", 0.0, 0.0, 0.0)
+        return ("CNY", "¥", 1.0, 3.0, 0.2)
+    if p == "moonshot" or "kimi" in short_m:
+        if "highspeed" in short_m:
+            return ("CNY", "¥", 6.0, 24.0, 1.0)
+        return ("CNY", "¥", 4.0, 16.0, 1.0)
+    if p == "zhipu" or "glm" in short_m:
+        if "4.7-flash" in short_m or "4-flash" in short_m:
+            return ("CNY", "¥", 0.1, 0.1, 0.02)
+        if "flash" in short_m:
+            return ("CNY", "¥", 0.5, 2.0, 0.1)
+        if "turbo" in short_m:
+            return ("CNY", "¥", 1.0, 4.0, 0.2)
+        return ("CNY", "¥", 4.0, 12.0, 0.8)
+    if p == "volcengine" or "doubao" in short_m:
+        if "lite" in short_m:
+            return ("CNY", "¥", 0.3, 0.6, 0.06)
+        return ("CNY", "¥", 0.8, 2.0, 0.16)
+    if p == "siliconflow":
+        if any(k in short_m for k in ("7b", "8b", "9b")):
+            return ("CNY", "¥", 0.0, 0.0, 0.0)
+        return ("CNY", "¥", 1.26, 1.26, 0.25)
+
+    # 海外美元计价平台（USD / 百万 tokens）
+    if p == "gemini" or "gemini" in short_m:
+        if "flash-lite" in short_m or "lite" in short_m:
+            return ("USD", "$", 0.10, 0.40, 0.025)
+        if "flash" in short_m:
+            return ("USD", "$", 0.30, 2.50, 0.075)
+        return ("USD", "$", 1.25, 10.0, 0.31)
+    if p == "anthropic" or "claude" in short_m:
+        if "haiku" in short_m:
+            return ("USD", "$", 1.0, 5.0, 0.10)
+        if "opus" in short_m:
+            return ("USD", "$", 15.0, 75.0, 1.50)
+        return ("USD", "$", 3.0, 15.0, 0.30)
+    if p == "openai" or re.match(r"^(gpt-|o1|o3|o4)", short_m):
+        if "mini" in short_m or "nano" in short_m:
+            return ("USD", "$", 0.40, 1.60, 0.10)
+        if "pro" in short_m or short_m.startswith(("o1", "o3")):
+            return ("USD", "$", 5.0, 20.0, 1.25)
+        return ("USD", "$", 2.0, 8.0, 0.50)
+    if p == "openrouter":
+        if "deepseek" in short_m:
+            return ("USD", "$", 0.28, 0.42, 0.03)
+        if "qwen" in short_m:
+            return ("USD", "$", 0.35, 1.40, 0.07)
+    return None
+
+
+def build_usage_summary(provider, model, raw_usage, finish_reason="", elapsed_ms=0):
+    in_tok = int(raw_usage.get("input_tokens") or 0)
+    out_tok = int(raw_usage.get("output_tokens") or 0)
+    cached_tok = int(raw_usage.get("cached_tokens") or 0)
+    reason_tok = int(raw_usage.get("reasoning_tokens") or 0)
+    total_tok = int(raw_usage.get("total_tokens") or (in_tok + out_tok))
+    exact_usd = raw_usage.get("exact_usd")
+
+    info = {
+        "provider": provider,
+        "model": model,
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cached_tokens": cached_tok,
+        "reasoning_tokens": reason_tok,
+        "total_tokens": total_tok,
+        "finish_reason": finish_reason or "",
+        "elapsed_ms": int(elapsed_ms or 0),
+        "currency": "",
+        "symbol": "",
+        "estimated_cost": None,
+        "cost_text": "",
+        "price_known": False,
+    }
+    if total_tok <= 0:
+        info["cost_text"] = "接口未返回 token 用量"
+        return info
+
+    if exact_usd is not None:
+        info.update({
+            "currency": "USD", "symbol": "$", "estimated_cost": round(exact_usd, 6),
+            "cost_text": f"${exact_usd:.4f}" if exact_usd >= 0.0001 else "< $0.0001",
+            "price_known": True,
+        })
+        return info
+
+    rate = _lookup_price_per_m(provider, model)
+    if rate:
+        cur, sym, r_in, r_out, r_cache = rate
+        uncached = max(0, in_tok - cached_tok)
+        cost = (uncached * r_in + cached_tok * r_cache + out_tok * r_out) / 1_000_000.0
+        if cost == 0:
+            ctext = f"免费 / {sym}0"
+        elif cost < 0.0001:
+            ctext = f"约 < {sym}0.0001"
+        else:
+            ctext = f"约 {sym}{cost:.4f}"
+        info.update({
+            "currency": cur, "symbol": sym, "estimated_cost": round(cost, 6),
+            "cost_text": ctext, "price_known": True,
+        })
+    else:
+        info["cost_text"] = "单价未知（以平台账单为准）"
+    return info
+
+
+def format_usage_brief(usage):
+    if not usage:
+        return ""
+    tot = usage.get("total_tokens") or 0
+    if tot <= 0:
+        return "（服务商未返回 token 统计）"
+    parts = [f"共 {tot:,} tokens（输入 {usage.get('input_tokens', 0):,} / 输出 {usage.get('output_tokens', 0):,}"]
+    if usage.get("reasoning_tokens"):
+        parts[0] += f"，含思考 {usage['reasoning_tokens']:,}"
+    parts[0] += "）"
+    if usage.get("cost_text"):
+        parts.append(usage["cost_text"])
+    return " · ".join(parts)
+
+
+def call_model_with_usage(provider, base_url, model, api_key, prompt, max_tokens=12288,
+                          timeout=120):
+    """调用用户自己的模型，返回 (text, usage_summary)。调用前做 SSRF 校验并自动适配参数差异。"""
     base_url = validate_base_url(base_url, provider)
+    t0 = time.monotonic()
+
     if provider == "gemini":
         url, headers, payload = build_gemini_request(
             base_url, model, api_key, prompt, max_tokens)
         data = _http_json(url, headers, payload, api_key, timeout)
-        return _extract_text(provider, data)
+        usage = build_usage_summary(
+            provider, model, _extract_usage(provider, data),
+            _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
+        return _extract_text(provider, data), usage
 
     if provider == "anthropic":
         url, headers, payload = build_anthropic_request(
-            base_url, model, api_key, prompt, max_tokens)
+            base_url, model, api_key, prompt, min(max_tokens, 8192))
         data = _http_json(url, headers, payload, api_key, timeout)
-        return _extract_text(provider, data)
+        usage = build_usage_summary(
+            provider, model, _extract_usage(provider, data),
+            _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
+        return _extract_text(provider, data), usage
 
     # OpenAI 及所有 OpenAI 兼容平台（DeepSeek/硅基流动/百炼/Kimi/智谱/火山方舟/OpenRouter/中转）
     is_reasoning = _is_openai_reasoning_model(model)
     use_comp_tok = is_reasoning and provider == "openai"
     inc_temp = not is_reasoning
     json_mode = True
+    cur_max = min(max_tokens, 8192) if provider in ("deepseek", "zhipu", "siliconflow") else max_tokens
 
-    for _ in range(3):
+    for _ in range(5):
         url, headers, payload = build_openai_request(
             base_url, model, api_key, prompt,
-            json_mode=json_mode, max_tokens=max_tokens,
+            json_mode=json_mode, max_tokens=cur_max,
             use_completion_tokens=use_comp_tok,
             include_temperature=inc_temp,
             provider=provider,
         )
         try:
             data = _http_json(url, headers, payload, api_key, timeout)
-            return _extract_text(provider, data)
+            usage = build_usage_summary(
+                provider, model, _extract_usage(provider, data),
+                _extract_finish_reason(provider, data), (time.monotonic() - t0) * 1000)
+            return _extract_text(provider, data), usage
         except AIError as e:
             if getattr(e, "http_status", None) not in (400, 422):
                 raise
             detail = (getattr(e, "detail", "") or "").lower()
             retried = False
-            if ("max_completion_tokens" in detail or "max_tokens" in detail) and not use_comp_tok:
+            if ("max_tokens" in detail or "max_completion_tokens" in detail) and any(
+                k in detail for k in ("range", "limit", "exceed", "maximum", "valid", "must be", "less than", "<=", "invalid")
+            ) and cur_max > 4096:
+                cur_max = 8192 if cur_max > 8192 else 4096
+                retried = True
+            elif ("max_completion_tokens" in detail or "max_tokens" in detail) and not use_comp_tok:
                 use_comp_tok = True
                 retried = True
             elif "max_completion_tokens" in detail and use_comp_tok:
@@ -541,6 +751,14 @@ def call_model(provider, base_url, model, api_key, prompt, max_tokens=8192,
             if not retried:
                 raise
     raise AIError("模型参数适配失败，请检查模型名是否支持对话接口。", 502, "provider_error")
+
+
+def call_model(provider, base_url, model, api_key, prompt, max_tokens=12288,
+               timeout=120):
+    """兼容旧调用签名，只返回文本。"""
+    text, _ = call_model_with_usage(provider, base_url, model, api_key, prompt,
+                                    max_tokens=max_tokens, timeout=timeout)
+    return text
 
 
 def list_models(provider, base_url, api_key, timeout=20):
@@ -828,21 +1046,210 @@ def _clean_list(v, limit=20):
     return out[:limit]
 
 
-def extract_json(text):
-    text = str(text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I)
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        raise AIError("模型没有按要求返回 JSON，请重试一次或换个模型。",
-                      502, "bad_json")
+def _escape_control_in_strings(s):
+    """转义 JSON 字符串字面量内未转义的真实换行/制表符，避免 strict 解析失败。"""
+    out = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                out.append(ch)
+                esc = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
+def _repair_truncated_json(s):
+    """当模型因达到输出上限被截断时，回退到最后一个完整字段并自动闭合所有括号。"""
+    s = _escape_control_in_strings(s).strip()
+    if not s.startswith("{"):
+        return None
+    # 扫描字符并记录每个完整结束的 JSON 值位置与括号栈
+    stack = []
+    in_str = False
+    esc = False
+    for ch in s:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                stack.append("}")
+            elif ch == "[":
+                stack.append("]")
+            elif ch in ("}", "]"):
+                if stack and stack[-1] == ch:
+                    stack.pop()
+    # 若在字符串中途被截断，先尝试补引号并移除尾部不完整键值对
+    cand = s
+    if in_str:
+        cand = cand.rstrip("\\") + '"'
+    # 最多尝试从后往前剪掉截断的残片，再补全缺失的闭合括号
+    for _ in range(12):
+        cleaned = re.sub(r",\s*([}\]])", r"\1", cand).rstrip()
+        cleaned = re.sub(r'[,:]\s*$', "", cleaned)
+        # 重新计算当前未闭合的括号栈
+        st = []
+        ins = False
+        es = False
+        for ch in cleaned:
+            if ins:
+                if es:
+                    es = False
+                elif ch == "\\":
+                    es = True
+                elif ch == '"':
+                    ins = False
+            else:
+                if ch == '"':
+                    ins = True
+                elif ch == "{":
+                    st.append("}")
+                elif ch == "[":
+                    st.append("]")
+                elif ch in ("}", "]"):
+                    if st and st[-1] == ch:
+                        st.pop()
+        if ins:
+            cleaned = cleaned.rstrip("\\") + '"'
+        attempt = cleaned + "".join(reversed(st))
+        attempt = re.sub(r",\s*([}\]])", r"\1", attempt)
+        try:
+            obj = json.loads(attempt, strict=False)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            pass
+        # 裁掉最后一个逗号/未完成属性后重试
+        cut = max(cand.rfind(","), cand.rfind("{"), cand.rfind("["))
+        if cut <= 0:
+            break
+        cand = cand[:cut]
+    return None
+
+
+def _fix_unescaped_inner_quotes(s):
+    """修复模型在中文字符串值内偶发输出未转义 ASCII 双引号的情况（如 "在说"交给我"，保持"）。"""
+    out = []
+    in_str = False
+    esc = False
+    n = len(s)
+    for i, ch in enumerate(s):
+        if in_str:
+            if esc:
+                out.append(ch)
+                esc = False
+            elif ch == "\\":
+                out.append(ch)
+                esc = True
+            elif ch == '"':
+                # 判断是否为真正的 JSON 字符串结束引号：其后（跳过空白）应紧跟 : , } ] 或 EOF
+                j = i + 1
+                while j < n and s[j] in " \t\r\n":
+                    j += 1
+                if j >= n or s[j] in (",", "}", "]", ":"):
+                    out.append(ch)
+                    in_str = False
+                else:
+                    out.append('\\"')
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
+def _try_parse_dict(sub, dec):
     try:
-        data = json.loads(text[start:end + 1])
+        obj, _ = dec.raw_decode(sub)
+        if isinstance(obj, dict):
+            return obj
     except Exception:
-        raise AIError("模型返回的 JSON 解析失败，请重试一次或换个模型。",
+        pass
+    end = sub.rfind("}")
+    if end > 0:
+        piece = _escape_control_in_strings(sub[:end + 1])
+        piece = re.sub(r",\s*([}\]])", r"\1", piece)
+        for cand_str in (piece, _fix_unescaped_inner_quotes(piece)):
+            try:
+                obj = json.loads(cand_str, strict=False)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                pass
+    return None
+
+
+def extract_json(text, finish_reason="", usage=None):
+    raw = str(text or "").lstrip("\ufeff").strip()
+    # 移除推理模型偶尔混入正文的 <think>...</think> 思考段
+    raw = re.sub(r"<think>[\s\S]*?</think>", "", raw, flags=re.I).strip()
+
+    # 优先提取 markdown ```json ... ``` 代码块（避免正文里误出现的 { } 干扰）
+    candidates = []
+    for m in re.finditer(r"```(?:json)?\s*([\s\S]*?)```", raw, flags=re.I):
+        blk = m.group(1).strip()
+        if "{" in blk:
+            candidates.append(blk)
+    stripped = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.I).strip()
+    candidates.append(stripped)
+
+    dec = json.JSONDecoder(strict=False)
+    for cand in candidates:
+        # 优先定位最外层真正的 JSON 对象起始（通常是 {"key"...）
+        m_root = re.search(r'\{\s*"', cand)
+        first_pos = m_root.start() if m_root else cand.find("{")
+        if first_pos < 0:
+            continue
+        sub = cand[first_pos:]
+        obj = _try_parse_dict(sub, dec)
+        if obj is not None:
+            return obj
+        # 若最外层对象解析失败（例如被 max_tokens 截断），先对外层做截断修复，绝不误取内层子对象
+        repaired = _repair_truncated_json(_fix_unescaped_inner_quotes(sub))
+        if repaired is not None:
+            return repaired
+        repaired2 = _repair_truncated_json(sub)
+        if repaired2 is not None:
+            return repaired2
+
+    usage_tail = ("（本轮已消耗 " + format_usage_brief(usage) + "）") if usage and usage.get("total_tokens") else ""
+    if finish_reason in ("length", "max_tokens"):
+        raise AIError(
+            "模型输出达到最大长度被截断（JSON 未完整闭合），建议减少单次生成的风格/分镜数量，或换输出上限更高的模型。"
+            + usage_tail,
+            502, "json_truncated")
+    if stripped.find("{") < 0:
+        raise AIError("模型没有按要求返回 JSON，请重试一次或换个模型。" + usage_tail,
                       502, "bad_json")
-    if not isinstance(data, dict):
-        raise AIError("模型返回格式不对，请重试一次。", 502, "bad_json")
-    return data
+    raise AIError("模型返回的 JSON 格式异常（解析失败），请重试一次或换个模型。" + usage_tail,
+                  502, "bad_json")
 
 
 def clean_generated_shots(raw_shots, default_pose="duo", limit=8):
