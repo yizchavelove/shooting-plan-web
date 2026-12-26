@@ -383,6 +383,75 @@ h3 { font-size: 15.5px; color: var(--ink); margin: 16px 0 8px; display: flex; al
 .pdf-ref-item { border: 1px solid #d5e0ea; border-radius: 7px; padding: 6px; break-inside: avoid; }
 .pdf-ref-item img { width: 100%; max-height: 145px; object-fit: contain; border-radius: 5px; background: #f5f7fa; display: block; margin-bottom: 4px; }
 
+/* Set Switcher Tab Bar (多套系快捷切换栏) */
+.set-tabs-bar {
+  position: sticky;
+  top: 70px;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  padding: 10px 12px;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 18px rgba(16, 32, 52, 0.08);
+}
+.set-tabs-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  flex: 1;
+  min-width: 200px;
+}
+.set-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--card-alt);
+  color: var(--ink);
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.set-tab:hover { border-color: var(--accent); }
+.set-tab.active {
+  background: var(--navy2);
+  color: #fff;
+  border-color: var(--navy2);
+  box-shadow: 0 2px 8px rgba(22, 40, 63, 0.22);
+}
+[data-theme="dark"] .set-tab.active {
+  background: var(--accent);
+  color: #072012;
+  border-color: var(--accent);
+  box-shadow: 0 2px 10px rgba(82, 194, 136, 0.28);
+}
+.set-tab .st-cnt {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(127, 127, 127, 0.14);
+}
+.set-tab.active .st-cnt {
+  background: rgba(255, 255, 255, 0.22);
+  color: #e6f4ea;
+}
+[data-theme="dark"] .set-tab.active .st-cnt {
+  background: rgba(7, 32, 18, 0.18);
+  color: #072012;
+}
+@media (max-width: 720px) {
+  .set-tabs-bar { position: static; }
+}
+
 /* Progress */
 .progress { height: 7px; background: var(--line); border-radius: 999px; overflow: hidden; }
 .progress i { display: block; height: 100%; background: linear-gradient(90deg, var(--accent), var(--mint)); transition: width 0.25s ease; }

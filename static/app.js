@@ -363,6 +363,18 @@ function renderList() {
 
 /* ---------- 方案详情 ---------- */
 const propFilterState = {};
+const activeSetByPlan = {}; // planId -> setId | "__all__"
+
+function getActiveSetSelection(plan) {
+  const sets = (plan && plan.sets) || [];
+  if (!sets.length) return "__all__";
+  const k = String(plan.id);
+  const saved = activeSetByPlan[k];
+  if (saved === "__all__") return "__all__";
+  if (saved && sets.some(s => s.id === saved)) return saved;
+  activeSetByPlan[k] = sets[0].id;
+  return sets[0].id;
+}
 
 function getPropFilter(planId) {
   const k = String(planId);
@@ -373,6 +385,27 @@ function getPropFilter(planId) {
 function shortStyleTitle(name) {
   const s = String(name || "").trim();
   return s.length > 18 ? s.slice(0, 17) + "…" : s;
+}
+
+function setTabLabel(s, idx) {
+  const raw = String((s && s.name) || "").trim();
+  if (!raw) return `第${idx + 1}套`;
+  if (/^第[一二三四五六七八九十百\d]+套/.test(raw)) return shortStyleTitle(raw);
+  return shortStyleTitle(`第${idx + 1}套 · ${raw}`);
+}
+
+function scrollToSetTop() {
+  const bar = $("#setTabsBar");
+  const card = $("[data-set-card]");
+  const topbarH = ($(".topbar") && $(".topbar").offsetHeight) || 68;
+  const barH = (bar && getComputedStyle(bar).position === "sticky") ? (bar.offsetHeight + 12) : 12;
+  const anchor = card || bar;
+  if (!anchor) return;
+  const rect = anchor.getBoundingClientRect();
+  const safeTop = topbarH + barH + 4;
+  if (rect.top < safeTop - 16 || rect.top > window.innerHeight * 0.75) {
+    window.scrollTo({ top: Math.max(0, window.scrollY + rect.top - safeTop), behavior: "smooth" });
+  }
 }
 
 function propStyleBuckets(plan) {
@@ -582,39 +615,79 @@ function renderDetail() {
     ${p.set_desc ? `<pre class="wrap">${esc(p.set_desc)}</pre>` : ""}
   </div>
 
-  ${p.sets.map((s, sIdx) => {
-    const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
-    const sDone = s.shots.filter(x => x.done).length;
-    const sMin = s.shots.reduce((a, b) => a + (Number(b.duration_min) || 10), 0);
-    return `<div class="card" data-set-card="${s.id}">
-      <div class="row">
-        <h3 style="margin:0;flex:1">${esc(s.name)} <span class="tag meta">${sDone}/${s.shots.length} 镜 · ~${sMin}m</span></h3>
-        ${readonlyMode ? "" : `
-          <button class="sm" type="button" data-set-move="up" data-set-id="${s.id}" ${sIdx === 0 ? "disabled" : ""} title="套系上移">↑</button>
-          <button class="sm" type="button" data-set-move="down" data-set-id="${s.id}" ${sIdx === p.sets.length - 1 ? "disabled" : ""} title="套系下移">↓</button>
-          <button class="sm mint" type="button" data-set-aishots="${s.id}">✨ AI 续写分镜</button>
-          <button class="sm primary" type="button" data-shot-add="${s.id}">＋ 加分镜</button>
-          <button class="sm" type="button" data-set-edit="${s.id}">编辑这套</button>
-          <button class="sm danger" type="button" data-set-del="${s.id}">删这套</button>
-        `}
+  ${(() => {
+    const sets = p.sets || [];
+    const activeSel = getActiveSetSelection(p);
+    const showAll = activeSel === "__all__" || sets.length <= 1;
+    const shownSets = showAll ? sets : sets.filter(x => x.id === activeSel);
+    const activeIdx = showAll ? -1 : sets.findIndex(x => x.id === activeSel);
+
+    const tabsBar = (sets.length > 0 || !readonlyMode) ? `<div class="set-tabs-bar no-print" id="setTabsBar">
+      <div class="set-tabs-list">
+        ${sets.map((s, idx) => {
+          const sDone = s.shots.filter(x => x.done).length;
+          const isAct = !showAll ? (s.id === activeSel) : (sets.length === 1);
+          const tabLbl = setTabLabel(s, idx);
+          return `<button type="button" class="set-tab ${isAct ? "active" : ""}" data-set-tab="${s.id}" title="${esc(s.name)}">
+            <span>${esc(tabLbl)}</span>
+            <span class="st-cnt">${sDone}/${s.shots.length}</span>
+          </button>`;
+        }).join("")}
+        ${sets.length >= 2 ? `<button type="button" class="set-tab ${activeSel === "__all__" ? "active" : ""}" data-set-tab="__all__" title="纵向同时展开全部套系">📋 全部展开 (${sets.length})</button>` : ""}
       </div>
-      <h3>💡 打光灯位图</h3>
-      <div class="diagram-box">
-        <div class="diagram-bar">
-          <span class="muted">预设：${esc((LIGHTING_OPTS.find(x => x[0] === s.lighting_type) || ["", "通用"])[1])}</span>
-          <span class="sp"></span>
-          <button class="sm" type="button" data-dl-lsvg="${s.id}">⬇ 导出 SVG</button>
-          ${readonlyMode ? "" : `<button class="sm primary" type="button" data-edit-ldiag="${s.id}">✏️ 交互编辑灯位图</button>`}
+      ${readonlyMode ? "" : `<div class="row" style="gap:6px">
+        <button class="sm primary" data-add-set type="button">＋ 新增一套</button>
+        <button class="sm mint" data-ai-add-set type="button">✨ AI 生成新一套</button>
+      </div>`}
+    </div>` : "";
+
+    const cardsHtml = shownSets.map(s => {
+      const sIdx = sets.findIndex(x => x.id === s.id);
+      const lDiag = Diagrams.parseDiagram(s.lighting_json, () => Diagrams.lightingPreset(s.lighting_type, p.characters));
+      const sDone = s.shots.filter(x => x.done).length;
+      const sMin = s.shots.reduce((a, b) => a + (Number(b.duration_min) || 10), 0);
+      const stepNav = (!showAll && sets.length >= 2) ? `
+        <button class="sm no-print" type="button" data-set-step="-1" ${activeIdx <= 0 ? "disabled" : ""} title="切换到上一套">← 上一套</button>
+        <button class="sm no-print" type="button" data-set-step="1" ${activeIdx >= sets.length - 1 ? "disabled" : ""} title="切换到下一套">下一套 →</button>
+      ` : "";
+      return `<div class="card" data-set-card="${s.id}">
+        <div class="row">
+          <h3 style="margin:0;flex:1">${esc(s.name)} <span class="tag meta">${sDone}/${s.shots.length} 镜 · ~${sMin}m</span></h3>
+          ${stepNav}
+          ${readonlyMode ? "" : `
+            <button class="sm" type="button" data-set-move="up" data-set-id="${s.id}" ${sIdx === 0 ? "disabled" : ""} title="套系顺序前移">↑</button>
+            <button class="sm" type="button" data-set-move="down" data-set-id="${s.id}" ${sIdx === sets.length - 1 ? "disabled" : ""} title="套系顺序后移">↓</button>
+            <button class="sm mint" type="button" data-set-aishots="${s.id}">✨ AI 续写分镜</button>
+            <button class="sm primary" type="button" data-shot-add="${s.id}">＋ 加分镜</button>
+            <button class="sm" type="button" data-set-edit="${s.id}">编辑这套</button>
+            <button class="sm danger" type="button" data-set-del="${s.id}">删这套</button>
+          `}
         </div>
-        <div class="diagram">${Diagrams.renderDiagramSVG(lDiag)}</div>
-      </div>
-      ${s.lighting_desc ? `<pre class="wrap">${esc(s.lighting_desc)}</pre>` : ""}
-      <h3>🎞 分镜列表</h3>
-      <div class="grid">
-        ${s.shots.length ? s.shots.map((sh, i) => shotCard(sh, i, s.shots.length, s.id)).join("") : '<p class="muted">还没有分镜，点「＋ 加分镜」或「✨ AI 续写分镜」。</p>'}
-      </div>
-    </div>`;
-  }).join("")}
+        <h3>💡 打光灯位图</h3>
+        <div class="diagram-box">
+          <div class="diagram-bar">
+            <span class="muted">预设：${esc((LIGHTING_OPTS.find(x => x[0] === s.lighting_type) || ["", "通用"])[1])}</span>
+            <span class="sp"></span>
+            <button class="sm" type="button" data-dl-lsvg="${s.id}">⬇ 导出 SVG</button>
+            ${readonlyMode ? "" : `<button class="sm primary" type="button" data-edit-ldiag="${s.id}">✏️ 交互编辑灯位图</button>`}
+          </div>
+          <div class="diagram">${Diagrams.renderDiagramSVG(lDiag)}</div>
+        </div>
+        ${s.lighting_desc ? `<pre class="wrap">${esc(s.lighting_desc)}</pre>` : ""}
+        <h3>🎞 分镜列表</h3>
+        <div class="grid">
+          ${s.shots.length ? s.shots.map((sh, i) => shotCard(sh, i, s.shots.length, s.id)).join("") : '<p class="muted">还没有分镜，点「＋ 加分镜」或「✨ AI 续写分镜」。</p>'}
+        </div>
+        ${(!showAll && sets.length >= 2) ? `<div class="row no-print" style="margin-top:14px;padding-top:10px;border-top:1px dashed var(--line)">
+          <button class="sm" type="button" data-set-step="-1" ${activeIdx <= 0 ? "disabled" : ""}>← 上一套${activeIdx > 0 ? "：" + esc(shortStyleTitle(sets[activeIdx - 1].name)) : ""}</button>
+          <span class="sp"></span>
+          <button class="sm" type="button" data-set-step="1" ${activeIdx >= sets.length - 1 ? "disabled" : ""}>${activeIdx < sets.length - 1 ? "下一套：" + esc(shortStyleTitle(sets[activeIdx + 1].name)) + " →" : "已是最后一套"}</button>
+        </div>` : ""}
+      </div>`;
+    }).join("");
+
+    return tabsBar + cardsHtml;
+  })()}
 
   ${(p.loose_shots && p.loose_shots.length) ? `<div class="card">
     <h3 style="margin-top:0">📌 未分组分镜（${p.loose_shots.length}）</h3>
@@ -623,8 +696,8 @@ function renderDetail() {
   </div>` : ""}
 
   ${readonlyMode ? "" : `<div class="row no-print" style="margin-bottom:16px">
-    <button class="primary" id="addSet" type="button">＋ 新增一套（风格 / 服装）</button>
-    <button class="mint" id="aiAddSet" type="button">✨ AI 生成新一套</button>
+    <button class="primary" id="addSet" data-add-set type="button">＋ 新增一套（风格 / 服装）</button>
+    <button class="mint" id="aiAddSet" data-ai-add-set type="button">✨ AI 生成新一套</button>
   </div>`}
 
   <div class="card">
@@ -775,6 +848,24 @@ function renderDetail() {
     renderDetail();
   }));
 
+  $$("[data-set-tab]").forEach(b => b.addEventListener("click", () => {
+    const val = b.dataset.setTab;
+    activeSetByPlan[String(p.id)] = val === "__all__" ? "__all__" : +val;
+    renderDetail();
+    scrollToSetTop();
+  }));
+  $$("[data-set-step]").forEach(b => b.addEventListener("click", () => {
+    const sets = p.sets || [];
+    const curSel = getActiveSetSelection(p);
+    const curIdx = sets.findIndex(x => x.id === curSel);
+    const nextIdx = curIdx + Number(b.dataset.setStep || 0);
+    if (nextIdx >= 0 && nextIdx < sets.length) {
+      activeSetByPlan[String(p.id)] = sets[nextIdx].id;
+      renderDetail();
+      scrollToSetTop();
+    }
+  }));
+
   $$("[data-prop-filter]").forEach(b => b.addEventListener("click", () => {
     getPropFilter(p.id).style = b.dataset.propFilter;
     renderDetail();
@@ -810,8 +901,8 @@ function renderDetail() {
     await saveRefGallery(next);
   }));
 
-  if ($("#addSet")) $("#addSet").addEventListener("click", () => setForm(null));
-  if ($("#aiAddSet")) $("#aiAddSet").addEventListener("click", () => aiAddSetForm(p));
+  $$("[data-add-set]").forEach(b => b.addEventListener("click", () => setForm(null)));
+  $$("[data-ai-add-set]").forEach(b => b.addEventListener("click", () => aiAddSetForm(p)));
   syncAiSetJobUI();
   const addPropFn = async () => {
     const name = $("#newProp").value.trim();
@@ -1767,7 +1858,10 @@ function setForm(s) {
     };
     try {
       if (s) await api("PUT", "/api/sets/" + s.id, body);
-      else await api("POST", `/api/plans/${curPlan.id}/sets`, body);
+      else {
+        const r = await api("POST", `/api/plans/${curPlan.id}/sets`, body);
+        if (r && r.id) activeSetByPlan[String(curPlan.id)] = r.id;
+      }
       closeModal();
       toast(s ? "套系已更新" : "新套系已添加");
       openPlan(curPlan.id);
@@ -2248,11 +2342,10 @@ function clearAiSetDraft(planId) {
 
 function syncAiSetJobUI() {
   const sec = aiSetJob.running ? Math.floor((Date.now() - aiSetJob.startedAt) / 1000) : 0;
-  const pageBtn = $("#aiAddSet");
-  if (pageBtn) {
-    const isCur = aiSetJob.running && curPlan && aiSetJob.planId === curPlan.id;
-    pageBtn.textContent = isCur ? `⏳ AI 生成新套系中 ${sec}s…` : "✨ AI 生成新一套";
-  }
+  const isCur = aiSetJob.running && curPlan && aiSetJob.planId === curPlan.id;
+  $$("[data-ai-add-set]").forEach(btn => {
+    btn.textContent = isCur ? `⏳ AI 生成新套系中 ${sec}s…` : "✨ AI 生成新一套";
+  });
   const goBtn = $("#as_go");
   if (goBtn) {
     const modalPlanId = Number(goBtn.dataset.planId || 0);
@@ -2389,12 +2482,11 @@ function aiAddSetForm(plan) {
       const propMsg = d.added_props ? `、${d.added_props} 项新道具` : "";
       const uShort = formatAiUsageShort(d.usage);
       toast(`✨ 已生成「${d.set_name}」（${d.added_shots} 张分镜${propMsg}）！` + (uShort ? ` 本轮消耗：${uShort}` : ""), false, 6500);
+      if (d.set_id) activeSetByPlan[String(plan.id)] = d.set_id;
       curPlan = d.plan;
       renderDetail();
-      if (d.set_id) {
-        const card = $(`[data-set-card="${d.set_id}"]`);
-        if (card) card.scrollIntoView({ behavior: "smooth", block: "start" });
-      }
+      const targetEl = $("#setTabsBar") || (d.set_id ? $(`[data-set-card="${d.set_id}"]`) : null);
+      if (targetEl) targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (e) {
       clearInterval(aiSetJob.tickId);
       aiSetJob.tickId = null;
