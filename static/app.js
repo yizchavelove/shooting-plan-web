@@ -2746,9 +2746,50 @@ async function openPdfExportModal() {
 $("#themeBtn").addEventListener("click", () => {
   applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
 });
-$("#brandHome").addEventListener("click", () => {
-  if (readonlyMode) return;
-  if (me) loadPlans();
+async function goHome() {
+  closeModal(true);
+  const lb = $("#lightbox");
+  if (lb) { lb.style.display = "none"; lb.innerHTML = ""; }
+  const os = $("#onsite");
+  if (os && os.style.display !== "none") { os.style.display = "none"; os.innerHTML = ""; }
+  if (readonlyMode || /^\/share\//.test(location.pathname)) {
+    readonlyMode = false;
+    curPlan = null;
+    if (history.pushState) history.pushState(null, "", "/");
+    document.title = "拍摄方案库 · 分镜 · 布光 · 现场提词";
+    try {
+      const d = await api("GET", "/api/me");
+      if (d.user) {
+        me = d.user;
+        filter = { q: "", character: "", status: "" };
+        await loadPlans();
+        window.scrollTo({ top: 0, behavior: "smooth" });
+        return;
+      }
+    } catch (_) {}
+    me = null;
+    renderAuth();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (me) {
+    filter = { q: "", character: "", status: "" };
+    try {
+      await loadPlans();
+    } catch (e) {
+      if (e && e.status === 401) { me = null; renderAuth(); return; }
+      toast("返回主界面失败：" + (e.message || e), true);
+    }
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  } else {
+    renderAuth();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+}
+
+$("#brandHome").addEventListener("click", () => { goHome(); });
+$("#brandHome").addEventListener("keydown", e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); goHome(); }
 });
 $("#logoutBtn").addEventListener("click", async () => {
   await api("POST", "/api/logout");
